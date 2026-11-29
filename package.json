@@ -16,7 +16,7 @@
     "test:review-ui": "npm run i18n && node --test tests/review-ui.test.mjs"
   },
   "dependencies": {
-    "@codemirror/autocomplete": "^6.20.3",
+    "@codemirror/autocomplete": "^6.20.4",
     "@codemirror/commands": "^6.7.1",
     "@codemirror/lang-markdown": "^6.3.1",
     "@codemirror/language": "^6.10.6",
