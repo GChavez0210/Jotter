@@ -127,6 +127,7 @@ impl LooseFiles {
         &self,
         key: &str,
         content: &str,
+        expected: Option<&str>,
         app_data: &Path,
         keep_history: bool,
     ) -> Result<(), String> {
@@ -152,35 +153,124 @@ impl LooseFiles {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or("Invalid file name.")?;
-        // Standalone files can have names that vault naming rules intentionally disallow.
-        if let (Some(dir), Ok(previous)) = (&history, std::fs::read_to_string(path)) {
-            if previous != content {
-                let _ = crate::versions::snapshot(
-                    dir,
-                    name,
-                    &previous,
-                    crate::index::system_time_to_ms(std::time::SystemTime::now()),
-                    crate::versions::SNAPSHOT_INTERVAL_MS,
-                );
+        let now = crate::index::system_time_to_ms(std::time::SystemTime::now());
+        // Same discipline as a vault save: the text the editor believed was on disk and the text
+        // the disk actually held both reach history before a different disk copy is replaced.
+        let previous = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("Cannot read the previous note before saving: {error}")),
+        };
+        if previous.as_deref() != Some(content) {
+            if let Some(dir) = &history {
+                if let Some(baseline) = expected {
+                    let _ =
+                        crate::versions::snapshot(dir, name, baseline, now, crate::versions::SNAPSHOT_INTERVAL_MS);
+                }
+                if let Some(previous) = previous.as_deref() {
+                    if Some(previous) != expected {
+                        let _ = crate::versions::snapshot(dir, name, previous, now, 0);
+                    }
+                }
             }
         }
         crate::fs_atomic::atomic_write_str(path, content)
     }
 }
 
-pub fn save(app: &AppHandle, key: &str, content: &str) -> Result<(), String> {
+pub fn save(app: &AppHandle, key: &str, content: &str, expected: Option<&str>) -> Result<(), String> {
     let data = crate::platform::app_data_dir()?;
     let keep_history = app
         .state::<crate::AppState>()
         .version_history
         .load(std::sync::atomic::Ordering::Relaxed);
     app.state::<LooseFiles>()
-        .save(key, content, &data, keep_history)
+        .save(key, content, expected, &data, keep_history)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_stale_baseline_preserves_the_conflicting_disk_copy_in_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Stray.md");
+        std::fs::write(&file, "original").unwrap();
+        let state = LooseFiles::default();
+        let opened = state.open(&file, &[]).unwrap();
+        // The editor's baseline matches the disk, so only the replaced text is kept.
+        state
+            .save(&opened.path, "saved edit", Some("original"), data.path(), true)
+            .unwrap();
+        // Another program replaces the file after the save. The editor does not know yet.
+        std::fs::write(&file, "disk edit").unwrap();
+        state
+            .save(&opened.path, "local edits", Some("saved edit"), data.path(), true)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "local edits");
+        let texts = standalone_snapshot_texts(data.path());
+        assert!(texts.contains(&"original".to_string()), "the pre-edit text reached history");
+        assert!(
+            texts.contains(&"disk edit".to_string()),
+            "the disk copy the editor did not expect reached history"
+        );
+        assert!(!texts.contains(&"local edits".to_string()), "the text that replaced them is not a version");
+    }
+
+    fn standalone_snapshot_texts(app_data: &Path) -> Vec<String> {
+        let mut texts = Vec::new();
+        let Ok(vaults) = std::fs::read_dir(app_data.join("standalone").join("vaults")) else {
+            return texts;
+        };
+        for vault in vaults.flatten() {
+            let Ok(notes) = std::fs::read_dir(vault.path()) else { continue };
+            for note in notes.flatten() {
+                let Ok(versions) = std::fs::read_dir(note.path()) else { continue };
+                for version in versions.flatten() {
+                    let is_md = version
+                        .path()
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+                    if is_md {
+                        if let Ok(text) = std::fs::read_to_string(version.path()) {
+                            texts.push(text);
+                        }
+                    }
+                }
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn audit_a_missing_disk_copy_still_preserves_the_editor_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Stray.md");
+        std::fs::write(&file, "original").unwrap();
+        let state = LooseFiles::default();
+        let opened = state.open(&file, &[]).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        state.save(&opened.path, "local", Some("original"), data.path(), true).unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "local");
+        assert!(standalone_snapshot_texts(data.path()).contains(&"original".to_string()));
+    }
+
+    #[test]
+    fn unreadable_previous_text_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Stray.md");
+        std::fs::write(&file, "original").unwrap();
+        let state = LooseFiles::default();
+        let opened = state.open(&file, &[]).unwrap();
+        std::fs::write(&file, [0xff]).unwrap();
+        assert!(state.save(&opened.path, "local", Some("original"), data.path(), true).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), [0xff]);
+    }
+
     #[test]
     fn only_explicitly_opened_files_can_be_saved() {
         let dir = tempfile::tempdir().unwrap();
@@ -191,16 +281,17 @@ mod tests {
         std::fs::write(&other, "untouched").unwrap();
         let state = LooseFiles::default();
         assert!(state
-            .save(file.to_str().unwrap(), "not allowed", data.path(), true)
+            .save(file.to_str().unwrap(), "not allowed", None, data.path(), true)
             .is_err());
         let opened = state.open(&file, &[]).unwrap();
         state
-            .save(&opened.path, "local edits", data.path(), true)
+            .save(&opened.path, "local edits", None, data.path(), true)
             .unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "local edits");
+        assert!(standalone_snapshot_texts(data.path()).contains(&"original".to_string()));
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "untouched");
         assert!(state
-            .save(other.to_str().unwrap(), "not allowed", data.path(), true)
+            .save(other.to_str().unwrap(), "not allowed", None, data.path(), true)
             .is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }

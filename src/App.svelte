@@ -605,7 +605,10 @@
     window.addEventListener('drop', handleFileDrop, true);
     window.addEventListener('dragover', handleFileDragOver, true);
     askStore.canOpen = () => !closing && !extractRequest && !missingWikiLinkPrompt && !vaultStore.linkUpdatePrompt;
-    setOpenNoteEditApplier((path, edits) => editorForPath(path)?.applyTextEdits(edits) ?? false);
+    setOpenNoteEditApplier(
+      (path, edits) => editorForPath(path)?.applyTextEdits(edits, path) ?? false,
+      (path) => Boolean(editorForPath(path)),
+    );
     const cleanupSettings = settingsStore.initFromStorageAndSystem();
     void systemStore.reloadSnippets();
     void aiStore.ensureLoaded();
@@ -641,11 +644,12 @@
     });
 
     // The quick capture window sends its entries here, where the open notes live.
-    void listenCaptureRequests((request) =>
-      request.profile && request.profile !== INBOX_PROFILE_ID
+    void listenCaptureRequests((request) => {
+      if (closing || tabsStore.vaultTransition) return Promise.reject(new Error(m.capture_unsaved()));
+      return request.profile && request.profile !== INBOX_PROFILE_ID
         ? vaultStore.captureWithProfile(request.profile, request.text)
-        : vaultStore.captureEntry(request.note, request.text)
-    )
+        : vaultStore.captureEntry(request.note, request.text);
+    })
       .then((unlisten) => {
         unlistenCapture = unlisten;
       })
@@ -674,7 +678,11 @@
       if (!openedFiles) {
         const lastVault = appStorage.getItem('jotter.lastVaultPath');
         if (lastVault) await vaultStore.openVaultByPath(lastVault);
-        vaultStore.reportInterruptedExtraction();
+      }
+      try {
+        await vaultStore.reportInterruptedOperations();
+      } catch (error) {
+        clipboardStore.setStatus(m.status_open_failed({ error: String(error) }));
       }
       ready = true;
       if (pending) await receiveFiles();
@@ -703,6 +711,7 @@
   });
 
   onDestroy(() => {
+    setOpenNoteEditApplier(null);
     backupStore.stop();
     unlistenFsEvents?.();
     unlistenQuit?.();
@@ -784,6 +793,16 @@
 
   <div class="main-column">
     <TitleBar {sidebarVisible} />
+    {#if vaultStore.recoveryReports.length}
+      <div class="external-reload-banner" role="status">
+        <ul>
+          {#each vaultStore.recoveryReports as report}
+            <li>{report}</li>
+          {/each}
+        </ul>
+        <button type="button" onclick={() => { vaultStore.recoveryReports = []; }}>{m.common_close()}</button>
+      </div>
+    {/if}
 
     {#if !vaultStore.vaultSnapshot && !tabsStore.scratchpadMode && !tabsStore.openTabs.length}
       <FirstRunScreen

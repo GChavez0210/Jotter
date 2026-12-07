@@ -28,13 +28,20 @@ export function editsMatch(doc: { sliceString(from: number, to: number): string;
 type EditApplier = (path: string, edits: TextEdit[]) => boolean;
 
 let applier: EditApplier | null = null;
+let mounted: ((path: string) => boolean) | null = null;
 
 /** The editor registers itself here so the vault store can edit the note on screen. */
-export function setOpenNoteEditApplier(next: EditApplier | null) {
+export function setOpenNoteEditApplier(next: EditApplier | null, hasEditor: ((path: string) => boolean) | null = null) {
   applier = next;
+  mounted = hasEditor;
 }
 
-/** Applies `edits` in the editor as one undo step. False when that note is not the one on screen. */
+/** A mounted editor that refused an edit must never fall back to a store-only mutation. */
+export function hasOpenNoteEditor(path: string): boolean {
+  return mounted?.(path) ?? false;
+}
+
+/** Applies `edits` in the editor as one undo step. False also means validation refused it. */
 export function applyToOpenNote(path: string, edits: TextEdit[]): boolean {
   return applier?.(path, edits) ?? false;
 }

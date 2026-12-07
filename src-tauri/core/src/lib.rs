@@ -14,6 +14,7 @@ pub mod md_scan;
 pub mod os_trash;
 pub mod plain;
 pub mod platform;
+pub mod recovery;
 pub mod recycle;
 pub mod search;
 pub mod semantic;

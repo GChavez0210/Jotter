@@ -137,6 +137,8 @@ export interface TextEdit {
 export interface NoteEdits {
   /** The note's path after the rename. */
   path: string;
+  /** The note's text as the planner read it; the apply refuses a note that changed since. */
+  content: string;
   edits: TextEdit[];
 }
 
@@ -170,6 +172,8 @@ export interface AppliedEdits {
   applied: number;
   skipped: number;
   reverse: TextEdit[];
+  /** The note's text after the applied edits, when any edit applied. */
+  updated: string | null;
 }
 
 export interface BrokenLink {

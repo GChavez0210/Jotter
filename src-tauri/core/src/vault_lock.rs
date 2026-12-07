@@ -12,15 +12,7 @@ pub struct VaultWriteLock {
 impl VaultWriteLock {
     pub fn acquire(app_data_dir: &Path, vault_root: &Path) -> Result<Self, String> {
         let root = fs::canonicalize(vault_root).map_err(|err| format!("Cannot resolve vault: {err}"))?;
-        let folder = app_data_dir.join("vault-locks");
-        fs::create_dir_all(&folder).map_err(|err| format!("Cannot create the vault lock folder: {err}"))?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(folder.join(format!("{}.lock", crate::platform::vault_key(&root))))
-            .map_err(|err| format!("Cannot open the vault write lock: {err}"))?;
+        let file = Self::open_file(app_data_dir, &crate::platform::vault_key(&root))?;
 
         // Keep the file in place after release. Unlinking it would let another process
         // create and lock a different file while a waiter still holds the original handle.
@@ -37,5 +29,30 @@ impl VaultWriteLock {
                 Err(TryLockError::Error(err)) => return Err(format!("Cannot lock the vault: {err}")),
             }
         }
+    }
+
+    /// Lets recovery cleanup inspect an unopened or deleted vault without waiting for a writer.
+    pub(crate) fn try_acquire_key(app_data_dir: &Path, key: &str) -> Result<Option<Self>, String> {
+        let file = Self::open_file(app_data_dir, key)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(err)) => Err(format!("Cannot lock the vault: {err}")),
+        }
+    }
+
+    fn open_file(app_data_dir: &Path, key: &str) -> Result<File, String> {
+        if key.len() != 16 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("Invalid vault lock key.".into());
+        }
+        let folder = app_data_dir.join("vault-locks");
+        fs::create_dir_all(&folder).map_err(|err| format!("Cannot create the vault lock folder: {err}"))?;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(folder.join(format!("{key}.lock")))
+            .map_err(|err| format!("Cannot open the vault write lock: {err}"))
     }
 }

@@ -62,7 +62,7 @@ use crate::types::{
 };
 use crate::vault::{
     create_vault_folder, create_vault_note, delete_vault_entry, load_recent_vaults,
-    read_vault_note, record_recent_vault, remove_recent_vault, rename_vault_entry, save_vault_note,
+    read_vault_note, record_recent_vault, remove_recent_vault, save_vault_note,
     scan_vault_snapshot, validate_entry_name,
 };
 
@@ -646,8 +646,12 @@ fn create_note(
     state: State<'_, AppState>,
     rel_path: String,
     initial_content: Option<String>,
+    vault_generation: u64,
 ) -> Result<(VaultSnapshot, NoteDocument), String> {
     let _operation = state.vault_operation.lock_recover();
+    if vault_generation != state.vault_generation.load(Ordering::SeqCst) {
+        return Err("The vault changed before the note could be created.".into());
+    }
     let vault_root = require_active_vault(&state)?;
     let write_lock = jotter_core::vault_lock::VaultWriteLock::acquire(&app_data_dir_of(&state), &vault_root)?;
     let content = initial_content.unwrap_or_default();
@@ -690,8 +694,13 @@ fn take_opened_markdown_files(app: AppHandle) -> Result<Vec<loose_files::OpenedM
 }
 
 #[tauri::command(async)]
-fn save_standalone_markdown(app: AppHandle, path: String, content: String) -> Result<(), String> {
-    loose_files::save(&app, &path, &content)
+fn save_standalone_markdown(
+    app: AppHandle,
+    path: String,
+    content: String,
+    expected: ExpectedNoteContent,
+) -> Result<(), String> {
+    loose_files::save(&app, &path, &content, expected.content.as_deref())
 }
 
 #[derive(serde::Deserialize)]
@@ -728,8 +737,15 @@ fn save_note(
 }
 
 #[tauri::command(async)]
-fn create_folder(state: State<'_, AppState>, rel_path: String) -> Result<VaultSnapshot, String> {
+fn create_folder(
+    state: State<'_, AppState>,
+    rel_path: String,
+    vault_generation: u64,
+) -> Result<VaultSnapshot, String> {
     let _operation = state.vault_operation.lock_recover();
+    if vault_generation != state.vault_generation.load(Ordering::SeqCst) {
+        return Err("The vault changed before the folder could be created.".into());
+    }
     let vault_root = require_active_vault(&state)?;
     let _write_lock = jotter_core::vault_lock::VaultWriteLock::acquire(&app_data_dir_of(&state), &vault_root)?;
     let clean = crate::vault::normalize_rel_path(&rel_path);
@@ -746,13 +762,16 @@ fn rename_entry(
     let _operation = state.vault_operation.lock_recover();
     let vault_root = require_active_vault(&state)?;
     let _write_lock = jotter_core::vault_lock::VaultWriteLock::acquire(&app_data_dir_of(&state), &vault_root)?;
-    let res = rename_vault_entry(&vault_root, &old_rel_path, &new_rel_path)?;
-    // The AI selection follows the note, so a hidden note stays hidden.
-    if let Err(err) = crate::ai_access::AccessRules::update(&app_data_dir_of(&state), &vault_root, |rules| {
-        rules.rename(&res.old_rel_path, &res.new_rel_path)
-    }) {
-        eprintln!("Cannot move the AI note selection: {err}");
-    }
+    // One core operation covers the rename, the version history, and the AI selection, the same
+    // way the CLI runs it.
+    let (res, _) = vault::rename_with_history(
+        &vault_root,
+        &versions_dir(&state, &vault_root),
+        &app_data_dir_of(&state),
+        &vault_root,
+        &old_rel_path,
+        &new_rel_path,
+    )?;
     mark_self_write(&state.recent_self_writes, &res.old_rel_path);
     mark_self_write(&state.recent_self_writes, &res.new_rel_path);
 
@@ -795,13 +814,6 @@ fn rename_entry(
         state.index_dirty.store(true, Ordering::Relaxed);
         eprintln!("Index update after rename failed: {err}");
     }
-
-    // Version history follows the note, the same way pins do.
-    let _ = crate::versions::rename(
-        &versions_dir(&state, &vault_root),
-        &res.old_rel_path,
-        &res.new_rel_path,
-    );
 
     // A pinned note keeps its pin through a rename or a move, including inside a renamed folder.
     let file = pins_file(&state, &vault_root);
@@ -1004,25 +1016,39 @@ async fn plan_link_updates(
     .map_err(|e| format!("Link scan failed: {e}"))?
 }
 
-/// Applies planned link edits to a note that is not open in the editor. The write is not marked
-/// as the app's own, so the file watcher refreshes the note if a tab has it open.
+/// Applies planned link edits to a note that is not open in the editor. The write is marked
+/// as the app's own; the frontend adopts the returned text into any background tab.
 #[tauri::command(async)]
 fn apply_link_edits(
     state: State<'_, AppState>,
     rel_path: String,
     edits: Vec<crate::link_update::TextEdit>,
+    planned_content: Option<String>,
 ) -> Result<crate::link_update::AppliedEdits, String> {
     let _operation = state.vault_operation.lock_recover();
     let vault_root = require_active_vault(&state)?;
     let _write_lock = jotter_core::vault_lock::VaultWriteLock::acquire(&app_data_dir_of(&state), &vault_root)?;
     // The rewritten note keeps its previous text in version history, as it does for the CLI.
     keep_previous_text(&state, &vault_root, &rel_path, 0);
-    let applied = crate::link_update::apply_edits_to_note(&vault_root, &rel_path, &edits)?;
+    let applied = crate::link_update::apply_edits_to_note(&vault_root, &rel_path, &edits, planned_content.as_deref())?;
     if applied.applied > 0 {
         let rel = crate::vault::ensure_md_extension(&rel_path);
+        if let Some(updated) = &applied.updated {
+            record_self_write_content(&state.recent_self_writes, &rel, updated);
+        }
         reindex_note(&state, &vault_root, &rel, None);
     }
     Ok(applied)
+}
+
+/// Takes an interrupted CLI rename record after its writer releases the vault lock.
+#[tauri::command(async)]
+fn take_pending_agent_rename(
+    state: State<'_, AppState>,
+) -> Result<Option<jotter_core::recovery::PendingRename>, String> {
+    let _operation = state.vault_operation.lock_recover();
+    let vault_root = require_active_vault(&state)?;
+    jotter_core::recovery::take_rename(&app_data_dir_of(&state), &vault_root)
 }
 
 /// Scans the open vault for broken links, unused attachments, empty notes, and duplicate titles.
@@ -2030,6 +2056,8 @@ pub fn run() {
             version_history: Arc::new(AtomicBool::new(true)),
         })
         .setup(|app| {
+            let data = app_data_dir_of(&app.state::<AppState>());
+            tauri::async_runtime::spawn_blocking(move || jotter_core::recovery::prune_stale_renames(&data));
             crate::tray::create_tray(app)?;
             spawn_reminder_loop(app.handle().clone());
             spawn_backup_loop(app.handle().clone());
@@ -2081,6 +2109,7 @@ pub fn run() {
             get_vault_health,
             plan_link_updates,
             apply_link_edits,
+            take_pending_agent_rename,
             pick_task_calendar_path,
             load_app_settings,
             save_app_settings,

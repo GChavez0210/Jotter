@@ -4,6 +4,23 @@ All notable changes to Jotter are listed here, newest first. The format follows 
 
 ## [Unreleased]
 
+### Changed
+
+- **Quick capture cannot race an open note.** A capture entry for a note with an open tab now goes through that tab: the note on screen takes it in the editor, and a background tab takes it through autosave. Only notes with no open tab are appended on disk, so the watcher can no longer reassert a tab's text over a just-appended entry.
+- **Link rewrites refuse notes that changed since the plan.** The link-update plan now carries each affected note's text, and applying the edits skips a note whole when its text no longer matches, so a concurrent CLI or sync edit elsewhere in the note is never merged into the rewrite. The applied text comes back with the result, so **Undo last link update** checks its rewrites against the disk the same way.
+- **Standalone files save with the same revision discipline as vault notes.** The save sends the text the editor believed was on disk; a conflicting disk copy and the baseline reach the standalone version history before the local text is written.
+- **Creating notes and folders checks the vault generation**, like saving and importing already did, so a create cannot land in a vault that was switched mid-flight.
+- **A CLI rename that dies midway is reported.** The CLI records a rename-with-links before it starts and clears it when it finishes; the desktop takes the record when the vault opens and reports which rename may have left stale links. The desktop and the CLI now share one core rename operation that moves the file, the version history, and the AI note selection together.
+- Extraction, rename-with-link-updates, link-update undo, and Markdown import record into one shared pending-operation journal in app data. The record is flushed before the first write and reported at the next launch if Jotter closed mid-operation.
+
+### Fixed
+
+- Capture uses editor-normalized line endings, rejects a mounted editor's refusal instead of changing only its tab, and isolates each entry in undo history. Closed-note appends serialize with tab reads and recheck the target after autosave, including when a tab opens during IPC.
+- Link updates and undo adopt their own disk writes into background tabs instead of invoking watcher reconciliation, which could overwrite the completed update. Disk-baseline refusals count as skipped links in both desktop undo and CLI rename results.
+- Standalone saves preserve an available editor baseline even when the disk file disappeared, and stop on other disk-read errors rather than overwriting unreadable content.
+- Interrupted-operation messages remain visible together until dismissed, including on file-association startup. Failed post-rename work retains its journal record. Journal entries expire at 24 hours and stale or malformed entries are pruned.
+- CLI rename records must reach disk before the rename starts. Reporting uses the vault write lock so it cannot consume a live operation or double-report concurrent reads. Reports do not assume the rename happened; startup prunes expired records even for unopened vaults without touching live writers.
+
 ## [0.8.3] - 2026-12-07
 
 ### Added

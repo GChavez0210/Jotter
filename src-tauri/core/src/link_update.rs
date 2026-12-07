@@ -30,6 +30,9 @@ pub struct TextEdit {
 pub struct NoteEdits {
     /// The note's path after the rename.
     pub path: String,
+    /// The note's text as the planner read it. An apply refuses a note that changed since,
+    /// so a concurrent write elsewhere in the note is never merged into the rewrite.
+    pub content: String,
     pub edits: Vec<TextEdit>,
 }
 
@@ -47,6 +50,8 @@ pub struct AppliedEdits {
     pub skipped: usize,
     /// Edits that put the original text back, numbered in the changed note.
     pub reverse: Vec<TextEdit>,
+    /// The note's text after the applied edits, so an undo can check it against the disk.
+    pub updated: Option<String>,
 }
 
 enum SpanKind {
@@ -359,7 +364,7 @@ fn plan_entry_move(
             })
             .collect();
         plan.link_count += edits.len();
-        plan.notes.push(NoteEdits { path: source_after.to_string(), edits });
+        plan.notes.push(NoteEdits { path: source_after.to_string(), content: content.clone(), edits });
     }
     plan.notes.sort_by(|a, b| a.path.cmp(&b.path));
     plan
@@ -472,12 +477,29 @@ pub fn plan_link_updates(vault_root: &Path, old_rel: &str, new_rel: &str) -> Res
 }
 
 /// Applies `edits` to the note at `rel_path` and saves it. Returns what changed and how to undo it.
-pub fn apply_edits_to_note(vault_root: &Path, rel_path: &str, edits: &[TextEdit]) -> Result<AppliedEdits, String> {
+/// When `planned_content` is given and the note's text no longer matches it, the whole note is
+/// skipped: the note changed since the plan was made, and merging the edits could mix unrelated
+/// text into it.
+pub fn apply_edits_to_note(
+    vault_root: &Path,
+    rel_path: &str,
+    edits: &[TextEdit],
+    planned_content: Option<&str>,
+) -> Result<AppliedEdits, String> {
     let (abs_path, clean) = resolve_safe_vault_path(vault_root, &ensure_md_extension(rel_path))?;
     let content = fs::read_to_string(&abs_path).map_err(|e| format!("Cannot read '{clean}': {e}"))?;
-    let (updated, result) = apply_edits_to_string(&content, edits);
+    if planned_content.is_some_and(|planned| content != planned) {
+        return Ok(AppliedEdits {
+            applied: 0,
+            skipped: edits.len(),
+            reverse: Vec::new(),
+            updated: None,
+        });
+    }
+    let (updated, mut result) = apply_edits_to_string(&content, edits);
     if result.applied > 0 {
         atomic_write_str(&abs_path, &updated)?;
+        result.updated = Some(updated);
     }
     Ok(result)
 }
@@ -627,9 +649,24 @@ mod tests {
         let plan = plan_link_updates(dir.path(), "Old.md", "New").unwrap();
         assert_eq!(plan.link_count, 1);
         assert_eq!(plan.notes[0].path, "A.md");
-        let applied = apply_edits_to_note(dir.path(), "A.md", &plan.notes[0].edits).unwrap();
+        assert_eq!(plan.notes[0].content, "Link [[Old]]");
+        let applied = apply_edits_to_note(dir.path(), "A.md", &plan.notes[0].edits, Some(&plan.notes[0].content)).unwrap();
         assert_eq!(applied.applied, 1);
+        assert_eq!(applied.updated.as_deref(), Some("Link [[New]]"));
         assert_eq!(fs::read_to_string(dir.path().join("A.md")).unwrap(), "Link [[New]]");
+        // A note that changed since the plan is skipped whole, so unrelated text never merges.
+        fs::write(dir.path().join("A.md"), "Rewritten elsewhere").unwrap();
+        let refused = apply_edits_to_note(dir.path(), "A.md", &plan.notes[0].edits, Some(&plan.notes[0].content)).unwrap();
+        assert_eq!((refused.applied, refused.skipped), (0, plan.notes[0].edits.len()));
+        assert_eq!(refused.updated, None);
+        assert_eq!(fs::read_to_string(dir.path().join("A.md")).unwrap(), "Rewritten elsewhere");
+        // A concurrent edit outside every planned span must still refuse the whole note.
+        fs::write(dir.path().join("A.md"), "Link [[Old]]\nCLI addition").unwrap();
+        let refused = apply_edits_to_note(dir.path(), "A.md", &plan.notes[0].edits, Some(&plan.notes[0].content)).unwrap();
+        assert_eq!((refused.applied, refused.skipped), (0, 1));
+        assert_eq!(fs::read_to_string(dir.path().join("A.md")).unwrap(), "Link [[Old]]\nCLI addition");
+        fs::remove_file(dir.path().join("A.md")).unwrap();
+        assert!(apply_edits_to_note(dir.path(), "A.md", &plan.notes[0].edits, Some(&plan.notes[0].content)).is_err());
         // A folder has no links to update.
         fs::create_dir(dir.path().join("Folder")).unwrap();
         assert!(plan_link_updates(dir.path(), "Folder", "Other").unwrap().notes.is_empty());

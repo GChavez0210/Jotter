@@ -19,6 +19,7 @@ import {
   renameEntry,
   planLinkUpdates,
   applyLinkEdits,
+  takePendingAgentRename,
   quickCaptureAppend,
   pastePlainFromClipboard,
   pickMarkdownFiles,
@@ -28,7 +29,7 @@ import type { LinkUpdatePlan, RecentVault, TextEdit, VaultNode, VaultSnapshot } 
 import { appStorage } from '../appStorage';
 import { clipboardStore } from './clipboard.svelte';
 import { settingsStore } from './settings.svelte';
-import { tabsStore } from './tabs.svelte';
+import { tabsStore, editorText } from './tabs.svelte';
 import { invalidateImagePreviews } from '../imagePreviewCache';
 import { noteMoveDestination } from '../noteMove';
 import { fillTemplate, formatIsoDate, templateUsesClipboard } from '../templates';
@@ -40,9 +41,9 @@ import {
   hasLinkUnsafeChars,
   parsePendingExtraction,
   splitPadding,
-  type PendingExtraction,
 } from '../extractNote';
-import { applyToOpenNote, reverseEdits } from '../linkUpdates';
+import { applyToOpenNote, hasOpenNoteEditor, reverseEdits } from '../linkUpdates';
+import { listPendingOps, recordPendingOp, removePendingOp, type PendingOpInput } from '../pendingOps';
 import { captureEdit, normalizeCaptureNote } from '../quickCapture';
 import { m, trashName } from '../i18n.svelte';
 import { isMac, isWindows } from '../platform';
@@ -100,9 +101,12 @@ interface ChangedNote {
   path: string;
   /** Edits that put the note's links back as they were. */
   reverse: TextEdit[];
+  /** The note's text after the update, so an undo can check it against the disk. */
+  content: string | null;
 }
 
 class VaultStore {
+  recoveryReports = $state<string[]>([]);
   /** The question shown before a rename that would break links. */
   linkUpdatePrompt = $state<{
     oldRel: string;
@@ -260,6 +264,8 @@ class VaultStore {
         await tabsStore.openNoteInTab(firstFile.relPath);
       }
       clipboardStore.setStatus(m.status_opened_vault({ vault: snap.name, count: snap.noteCount }));
+      // A CLI rename that died midway leaves a record for this vault; take and report it.
+      await this.reportPendingAgentRename();
       return snap;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -422,7 +428,9 @@ class VaultStore {
     this.importing = true;
     let imported = 0;
     const failures: string[] = [];
+    recordPendingOp({ kind: 'import', vault: target.name });
     try {
+      await appStorage.flush();
       for (const file of files) {
         if (this.vaultSnapshot?.rootPath !== target.rootPath || this.vaultGeneration !== generation || tabsStore.vaultTransition) break;
         try {
@@ -441,6 +449,7 @@ class VaultStore {
       }
       clipboardStore.setStatus(m.import_markdown_result({ count: imported }) + (failures.length ? ` ${failures.join('; ')}` : ''));
     } finally {
+      removePendingOp('import');
       this.importing = false;
     }
   }
@@ -455,7 +464,7 @@ class VaultStore {
       : noteName;
     try {
       const titleBase = noteName.replace(/\.md$/i, '');
-      const [snap, doc] = await createNote(targetRel, content ?? `# ${titleBase}\n\n`);
+      const [snap, doc] = await createNote(targetRel, content ?? `# ${titleBase}\n\n`, this.vaultGeneration);
       this.vaultSnapshot = snap;
       this.bumpIndexVersion();
       tabsStore.addOrActivateCreatedDoc(doc.relPath, doc.title, doc.content);
@@ -474,7 +483,7 @@ class VaultStore {
       ? `${parentFolderRel}/${folderName}`
       : folderName;
     try {
-      this.vaultSnapshot = await createFolder(targetRel);
+      this.vaultSnapshot = await createFolder(targetRel, this.vaultGeneration);
       this.bumpIndexVersion();
       clipboardStore.setStatus(m.status_created_folder({ path: targetRel }));
     } catch (err) {
@@ -500,7 +509,13 @@ class VaultStore {
       // Without a plan the rename still goes ahead, as it did before links were followed.
     }
     if (this.vaultSnapshot?.rootPath !== root) return false;
+    // The rename is one file; rewriting the links touches many, so record it first.
+    if (plan) recordPendingOp({ kind: 'linkUpdate', from: oldRelPath, to: newRelPath });
+    let renameStarted = false;
+    let completed = false;
     try {
+      if (plan) await appStorage.flush();
+      renameStarted = true;
       const res = await renameEntry(oldRelPath, newRelPath);
       if (this.vaultSnapshot?.rootPath !== root) return false;
       this.vaultSnapshot = res.snapshot;
@@ -512,12 +527,23 @@ class VaultStore {
         (action === 'move' ? m.status_moved : m.status_renamed)({ from: res.oldRelPath, to: res.newRelPath })
       );
       if (plan) await this.updateLinks(plan);
+      completed = true;
       return true;
     } catch (err) {
       clipboardStore.setStatus(
         (action === 'move' ? m.status_move_failed : m.status_rename_failed)({ error: err instanceof Error ? err.message : String(err) })
       );
       return false;
+    } finally {
+      if (plan && (!renameStarted || completed)) {
+        removePendingOp('linkUpdate');
+        try {
+          await appStorage.flush();
+        } catch (error) {
+          // A leftover on disk is a conservative warning, not a failed file rename.
+          console.warn('Cannot clear the rename recovery record', error);
+        }
+      }
     }
   }
 
@@ -535,36 +561,71 @@ class VaultStore {
 
   /**
    * Applies edits to each note. The note on screen changes in one editor step, so Ctrl+Z undoes
-   * it. Other notes are saved directly. `lastLinkUpdate` keeps what undoing all of them needs.
+   * it. Disk edits, including background tabs, refuse a note whole when it changed since the
+   * plan. A background tab adopts our own disk write without watcher reconciliation.
+   * `lastLinkUpdate` keeps the resulting text as the disk baseline for undo.
    */
   private async applyEdits(
-    notes: { path: string; edits: TextEdit[] }[]
+    notes: { path: string; edits: TextEdit[]; content: string | null }[]
   ): Promise<{ changed: ChangedNote[]; skipped: number }> {
     const changed: ChangedNote[] = [];
-    const savedOnDisk: string[] = [];
     let skipped = 0;
     for (const note of notes) {
       if (applyToOpenNote(note.path, note.edits)) {
-        changed.push({ path: note.path, reverse: reverseEdits(note.edits) });
+        const after = tabsStore.openTabs.find((t) => sameNotePath(t.relPath, note.path))?.content ?? null;
+        changed.push({ path: note.path, reverse: reverseEdits(note.edits), content: after });
         continue;
       }
-      // Saving under the open editor would leave it showing text the file no longer has.
-      if (note.path === tabsStore.activeTabPath) {
+      // A mounted editor may have refused stale spans. Never write underneath it.
+      if (hasOpenNoteEditor(note.path)) {
         skipped += note.edits.length;
         continue;
       }
       try {
-        const result = await applyLinkEdits(note.path, note.edits);
-        skipped += result.skipped;
-        if (result.applied > 0) {
-          changed.push({ path: note.path, reverse: result.reverse });
-          savedOnDisk.push(note.path);
+        // Drain a background tab's earlier save before checking the disk baseline.
+        if (!(await tabsStore.flushAutosaveFor(note.path))) {
+          skipped += note.edits.length;
+          continue;
+        }
+        // Tab reads cannot publish an old copy while this disk mutation is in flight.
+        const result = await tabsStore.withNoteAccess(note.path, async () => {
+          if (hasOpenNoteEditor(note.path)) return null;
+          const tab = tabsStore.openTabs.find((tab) => sameNotePath(tab.relPath, note.path));
+          if (tab && (tab.dirty || (note.content != null && editorText(tab.content) !== editorText(note.content)))) {
+            return { applied: 0, skipped: note.edits.length, reverse: [], updated: null };
+          }
+          return applyLinkEdits(note.path, note.edits, note.content);
+        });
+        if (!result) {
+          // A pane mounted while this operation waited. Its editor is now authoritative.
+          const retried = await this.applyEdits([note]);
+          changed.push(...retried.changed);
+          skipped += retried.skipped;
+        } else {
+          skipped += result.skipped;
+          if (result.applied > 0 && result.updated !== null) {
+            const tab = tabsStore.openTabs.find((tab) => sameNotePath(tab.relPath, note.path));
+            if (tab) {
+              // Adopt our own write directly, never through watcher reconciliation, which would
+              // reassert the pre-update buffer. Preserve captures or typing made during IPC.
+              const accepted = editorText(tab.content) === editorText(result.updated)
+                || applyToOpenNote(note.path, note.edits)
+                || tabsStore.applyEditsToTab(note.path, note.edits);
+              tabsStore.acknowledgeDiskWrite(note.path, result.updated);
+              if (!(await tabsStore.flushAutosaveFor(note.path))) throw new Error(m.capture_unsaved());
+              if (!accepted) {
+                skipped += result.applied;
+                continue;
+              }
+            }
+            const after = tabsStore.openTabs.find((tab) => sameNotePath(tab.relPath, note.path))?.content ?? result.updated;
+            changed.push({ path: note.path, reverse: result.reverse, content: after });
+          }
         }
       } catch {
         skipped += note.edits.length;
       }
     }
-    if (savedOnDisk.length > 0) await tabsStore.handleExternalPathsChanged(savedOnDisk);
     this.bumpIndexVersion();
     return { changed, skipped };
   }
@@ -577,21 +638,45 @@ class VaultStore {
   }
 
   /**
-   * Adds a quick capture entry to the inbox note and returns its path. The note on screen takes
-   * the entry in the editor, keeping any unsaved typing; otherwise open tabs are saved first so
-   * the write on disk cannot clash with them.
+   * Adds a quick capture entry to the inbox note and returns its path. A note with an open tab
+   * takes the entry through that tab, so no write on disk can race the tab's own text: the note
+   * on screen changes in the editor, and a background tab takes it through autosave. Only a
+   * note with no open tab is appended on disk, after the other tabs are saved.
    */
   async captureEntry(note: string, text: string, compact = false): Promise<string> {
     const path = normalizeCaptureNote(note);
-    const tab = tabsStore.openTabs.find((t) => sameNotePath(t.relPath, path));
-    if (tab && tab.relPath === tabsStore.activeTabPath) {
-      const edit = captureEdit(tab.content, text, compact);
-      if (edit && applyToOpenNote(tab.relPath, [edit])) return tab.relPath;
-    }
+    const generation = this.vaultGeneration;
+    const checkSession = () => {
+      if (tabsStore.vaultTransition || this.vaultGeneration !== generation) throw new Error(m.capture_unsaved());
+    };
+    const captureInTab = (): string | null => {
+      checkSession();
+      const tab = tabsStore.openTabs.find((t) => sameNotePath(t.relPath, path));
+      if (tab) {
+        const edit = captureEdit(editorText(tab.content), text, compact);
+        if (!edit) return tab.relPath;
+        // On screen: one editor step keeps the unsaved typing and joins the undo history.
+        if (applyToOpenNote(tab.relPath, [edit])) return tab.relPath;
+        if (hasOpenNoteEditor(tab.relPath)) throw new Error(m.capture_unsaved());
+        // A background tab has no mounted editor to race; autosave writes the entry like any edit.
+        if (tabsStore.addCaptureToTab(tab.relPath, edit)) {
+          this.bumpIndexVersion();
+          return tab.relPath;
+        }
+        throw new Error(m.capture_unsaved());
+      }
+      return null;
+    };
+    const captured = captureInTab();
+    if (captured) return captured;
     if (!(await tabsStore.flushAllAutosaves())) throw new Error(m.capture_unsaved());
-    const saved = await quickCaptureAppend(path, text, compact);
-    this.bumpIndexVersion();
-    return saved;
+    return tabsStore.withNoteAccess(path, async () => {
+      const captured = captureInTab();
+      if (captured) return captured;
+      const saved = await quickCaptureAppend(path, text, compact);
+      this.bumpIndexVersion();
+      return saved;
+    });
   }
 
   /**
@@ -631,12 +716,12 @@ class VaultStore {
       backLinkLine,
     });
 
-    const pending: PendingExtraction = { source: args.sourceRel, dest, startedMs: Date.now() };
-    appStorage.setItem(PENDING_EXTRACTION_KEY, JSON.stringify(pending));
+    const pending: PendingOpInput = { kind: 'extract', source: args.sourceRel, dest };
+    recordPendingOp(pending);
     try {
       // The record has to reach the disk before the note does.
       await appStorage.flush();
-      const [snapshot, written] = await createNote(dest, content);
+      const [snapshot, written] = await createNote(dest, content, this.vaultGeneration);
       this.vaultSnapshot = snapshot;
       this.bumpIndexVersion();
       if (written.content.replace(/\r\n/g, '\n') !== content) {
@@ -646,16 +731,69 @@ class VaultStore {
       const replaced = args.apply(`[[${link}]]`);
       return { path: dest, replaced };
     } finally {
-      appStorage.removeItem(PENDING_EXTRACTION_KEY);
+      removePendingOp('extract');
     }
   }
 
-  /** Reports an extraction that a crash or a forced quit cut short, then forgets it. */
-  reportInterruptedExtraction() {
-    const pending = parsePendingExtraction(appStorage.getItem(PENDING_EXTRACTION_KEY));
-    if (!pending) return;
-    appStorage.removeItem(PENDING_EXTRACTION_KEY);
-    clipboardStore.setStatus(m.extract_interrupted({ dest: pending.dest, source: pending.source }));
+  /**
+   * Reports the multi-note operations that a crash or a forced quit cut short, then forgets
+   * them. Extraction records from before the shared journal keep their original message.
+   */
+  async reportInterruptedOperations() {
+    const reports: string[] = [];
+    const legacyRaw = appStorage.getItem(PENDING_EXTRACTION_KEY);
+    const pendingRaw = appStorage.getItem('jotter.pendingOps');
+    const legacy = parsePendingExtraction(legacyRaw);
+    if (legacy) {
+      appStorage.removeItem(PENDING_EXTRACTION_KEY);
+      reports.push(m.extract_interrupted({ dest: legacy.dest, source: legacy.source }));
+    }
+    for (const pending of listPendingOps()) {
+      removePendingOp(pending.kind);
+      let report: string;
+      switch (pending.kind) {
+        case 'extract':
+          report = m.extract_interrupted({ dest: pending.dest, source: pending.source });
+          break;
+        case 'linkUpdate':
+          report = m.recovery_link_update({ from: pending.from, to: pending.to });
+          break;
+        case 'linkUndo':
+          report = m.recovery_link_undo({ count: pending.count });
+          break;
+        case 'import':
+          report = m.recovery_import({ vault: pending.vault });
+          break;
+      }
+      reports.push(report);
+    }
+    try {
+      await appStorage.flush();
+    } catch (error) {
+      // Keep the records available for retry if their durable removal failed.
+      if (legacyRaw !== null) appStorage.setItem(PENDING_EXTRACTION_KEY, legacyRaw);
+      if (pendingRaw !== null) appStorage.setItem('jotter.pendingOps', pendingRaw);
+      throw error;
+    }
+    this.addRecoveryReports(reports);
+  }
+
+  private addRecoveryReports(reports: string[]) {
+    if (!reports.length) return;
+    this.recoveryReports = [...this.recoveryReports, ...reports];
+    clipboardStore.setStatus(this.recoveryReports.join(' '));
+  }
+
+  /** Reports a rename-with-links the CLI or a crashed desktop migration left for this vault. */
+  private async reportPendingAgentRename() {
+    try {
+      const pending = await takePendingAgentRename();
+      if (pending) {
+        this.addRecoveryReports([m.recovery_link_update({ from: pending.from, to: pending.to })]);
+      }
+    } catch {
+      // No vault open, or no backend. The record stays for the next launch.
+    }
   }
 
   /**
@@ -686,7 +824,7 @@ class VaultStore {
     for (let attempt = 0; ; attempt++) {
       const { path, content } = plan();
       try {
-        const [snapshot] = await createNote(path, content);
+        const [snapshot] = await createNote(path, content, this.vaultGeneration);
         this.vaultSnapshot = snapshot;
         this.bumpIndexVersion();
         return path;
@@ -705,10 +843,17 @@ class VaultStore {
     const last = this.lastLinkUpdate;
     if (!last) return;
     this.lastLinkUpdate = null;
-    const { changed } = await this.applyEdits(
-      last.map((note) => ({ path: note.path, edits: note.reverse }))
-    );
-    clipboardStore.setStatus(m.link_update_undone({ count: changed.length }));
+    recordPendingOp({ kind: 'linkUndo', count: last.length });
+    try {
+      await appStorage.flush();
+      const { changed, skipped } = await this.applyEdits(
+        last.map((note) => ({ path: note.path, edits: note.reverse, content: note.content }))
+      );
+      const done = m.link_update_undone({ count: changed.length });
+      clipboardStore.setStatus(skipped > 0 ? `${done} ${m.link_update_skipped({ count: skipped })}` : done);
+    } finally {
+      removePendingOp('linkUndo');
+    }
   }
 
   async moveNoteIntoFolder(source: string, folder: string, vaultRoot: string): Promise<boolean> {
@@ -826,7 +971,7 @@ class VaultStore {
       }
     }
     try {
-      const [snap, doc] = await createNote(relPath, fillDailyTemplate(template, now));
+      const [snap, doc] = await createNote(relPath, fillDailyTemplate(template, now), this.vaultGeneration);
       this.vaultSnapshot = snap;
       this.bumpIndexVersion();
       tabsStore.addOrActivateCreatedDoc(doc.relPath, doc.title, doc.content);

@@ -4,7 +4,11 @@ import { clipboardStore } from './clipboard.svelte';
 import { settingsStore } from './settings.svelte';
 import { m } from '../i18n.svelte';
 import { sameNotePath, notePathKey } from '../notePaths';
-import type { PaneId } from '../types';
+import type { PaneId, TextEdit } from '../types';
+import { editsMatch, hasOpenNoteEditor } from '../linkUpdates';
+
+/** CodeMirror represents all line endings as a single LF. Disk baselines keep their raw bytes. */
+export const editorText = (content: string): string => content.replace(/\r\n?/g, '\n');
 
 export interface OpenTab {
   relPath: string;
@@ -92,6 +96,7 @@ class TabsStore {
   private scrollSeq = 0;
   private autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private saves = new Map<string, Promise<boolean>>();
+  private noteAccess = new Map<string, Promise<void>>();
   private generation = 0;
   private vaultGeneration: number | undefined;
   get activeVaultGeneration() { return this.vaultGeneration; }
@@ -181,6 +186,33 @@ class TabsStore {
    * vault gave it. The second editor pane opens notes this way.
    */
   async loadTab(relPath: string): Promise<string | null> {
+    try {
+      return await this.withNoteAccess(relPath, () => this.loadTabUnlocked(relPath));
+    } catch (err) {
+      clipboardStore.setStatus(m.status_open_failed({ error: err instanceof Error ? err.message : String(err) }));
+      return null;
+    }
+  }
+
+  /** Serializes closed-note writes with tab reads, including reads already in flight. */
+  async withNoteAccess<T>(relPath: string, action: () => Promise<T>): Promise<T> {
+    const generation = this.generation;
+    const key = `${generation}:${notePathKey(relPath)}`;
+    const previous = this.noteAccess.get(key);
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    this.noteAccess.set(key, current);
+    try {
+      if (previous) await previous;
+      if (generation !== this.generation) throw new Error(m.capture_unsaved());
+      return await action();
+    } finally {
+      release();
+      if (this.noteAccess.get(key) === current) this.noteAccess.delete(key);
+    }
+  }
+
+  private async loadTabUnlocked(relPath: string): Promise<string | null> {
     const existing = this.openTabs.find(
       (t) => sameNotePath(t.relPath, relPath)
     );
@@ -195,7 +227,7 @@ class TabsStore {
       const tab: OpenTab = {
         relPath: doc.relPath,
         title: doc.title,
-        content: doc.content,
+        content: editorText(doc.content),
         savedContent: doc.content,
         dirty: false,
         externalChangePending: false,
@@ -215,7 +247,7 @@ class TabsStore {
     const newTab: OpenTab = {
       relPath,
       title,
-      content,
+      content: editorText(content),
       savedContent: content,
       dirty: false,
       externalChangePending: false,
@@ -324,7 +356,7 @@ class TabsStore {
       try {
         const expected = tab.diskCopyMissing ? null : tab.savedContent;
         const savedDoc = tab.standalonePath
-          ? await saveStandaloneMarkdown(tab.standalonePath, contentToSave).then(() => ({ relPath, title: tab.title, content: contentToSave }))
+          ? await saveStandaloneMarkdown(tab.standalonePath, contentToSave, expected).then(() => ({ relPath, title: tab.title, content: contentToSave }))
           : await saveNote(relPath, contentToSave, vaultGeneration, expected);
         if (generation !== this.generation) return false;
         if (!savedDoc) {
@@ -423,12 +455,53 @@ class TabsStore {
     }
   }
 
+  /**
+   * Appends a capture entry to a note whose tab is open but not on screen, so no editor is
+   * mounted for it and no disk write can race the tab. The next autosave writes the entry.
+   * False when the tab is gone or the entry no longer matches the tab's text.
+   */
+  addCaptureToTab(relPath: string, edit: TextEdit): boolean {
+    return this.applyEditsToTab(relPath, [edit]);
+  }
+
+  /** Changes only an unmounted tab. Its autosave owns the disk write and any in-flight save. */
+  applyEditsToTab(relPath: string, edits: TextEdit[], baseline?: string | null): boolean {
+    const tab = this.openTabs.find((t) => sameNotePath(t.relPath, relPath));
+    if (!tab || hasOpenNoteEditor(relPath)) return false;
+    const content = editorText(tab.content);
+    if (baseline != null && content !== editorText(baseline)) return false;
+    if (!editsMatch({ length: content.length, sliceString: (from, to) => content.slice(from, to) }, edits)) return false;
+    let updated = content;
+    for (const edit of [...edits].sort((a, b) => b.from - a.from)) {
+      updated = updated.slice(0, edit.from) + edit.insert + updated.slice(edit.to);
+    }
+    this.openTabs = this.openTabs.map((t) =>
+      sameNotePath(t.relPath, relPath)
+        ? { ...t, content: updated, dirty: updated !== t.savedContent, locallyEdited: true }
+        : t
+    );
+    this.scheduleAutosave(relPath);
+    return true;
+  }
+
   /** Takes text written to a note outside the editor, such as a restored version. */
   applyRestoredContent(relPath: string, content: string) {
     this.openTabs = this.openTabs.map((t) =>
       sameNotePath(t.relPath, relPath)
-        ? { ...t, content, savedContent: content, diskCopyMissing: false, dirty: false, externalChangePending: false }
+        ? { ...t, content: editorText(content), savedContent: content, diskCopyMissing: false, dirty: false, externalChangePending: false }
         : t
+    );
+  }
+
+  /** Records a coordinated disk write without replacing edits made while IPC was pending. */
+  acknowledgeDiskWrite(relPath: string, content: string) {
+    this.openTabs = this.openTabs.map((tab) =>
+      sameNotePath(tab.relPath, relPath)
+        ? {
+            ...tab, savedContent: content, diskCopyMissing: false, externalChangePending: false,
+            dirty: editorText(tab.content) !== editorText(content), locallyEdited: true,
+          }
+        : tab
     );
   }
 
@@ -476,7 +549,7 @@ class TabsStore {
         sameNotePath(t.relPath, relPath)
           ? {
               ...t,
-              content: doc.content,
+              content: editorText(doc.content),
               savedContent: doc.content,
               diskCopyMissing: false,
               dirty: false,
