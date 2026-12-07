@@ -31,9 +31,12 @@ pub struct PendingRename {
 }
 
 fn file_path(app_data_dir: &Path, vault_root: &Path) -> PathBuf {
+    // Match VaultWriteLock even when a caller supplies a Windows short name or macOS /var alias.
+    // Cleanup locks by this filename's key without reopening the vault.
+    let root = fs::canonicalize(vault_root).unwrap_or_else(|_| vault_root.to_path_buf());
     app_data_dir
         .join("vaults")
-        .join(format!("{}.pending-rename.json", vault_key(vault_root)))
+        .join(format!("{}.pending-rename.json", vault_key(&root)))
 }
 
 /// The caller holds the vault write lock. A failed journal write stops the rename before it
@@ -156,8 +159,19 @@ mod tests {
         let desktop_root = vault.path().canonicalize().unwrap();
         assert_eq!(agent_root, desktop_root);
         assert_eq!(vault_key(&agent_root), vault_key(&desktop_root));
-        record_rename(data.path(), &agent_root, "Old.md", "New.md").unwrap();
+        assert_eq!(file_path(data.path(), &short), file_path(data.path(), &desktop_root));
+        record_rename(data.path(), &short, "Old.md", "New.md").unwrap();
         assert!(take_rename(data.path(), &desktop_root).unwrap().is_some());
+        record_rename(data.path(), &short, "Old.md", "New.md").unwrap();
+        let record = file_path(data.path(), &short);
+        let old = crate::index::system_time_to_ms(std::time::SystemTime::now()) - STALE_MS;
+        fs::write(&record, format!(r#"{{"from":"Old.md","to":"New.md","startedMs":{old}}}"#)).unwrap();
+        let writer = VaultWriteLock::acquire(data.path(), &desktop_root).unwrap();
+        prune_stale_renames(data.path());
+        assert!(record.exists(), "cleanup must respect the writer reached through another spelling");
+        drop(writer);
+        prune_stale_renames(data.path());
+        assert!(!record.exists());
         // Filesystems with 8.3 names disabled return the original spelling.
         eprintln!("short spelling differs: {}", short != vault.path());
     }
