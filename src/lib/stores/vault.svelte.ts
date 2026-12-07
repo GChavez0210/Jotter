@@ -5,6 +5,7 @@ import {
   createFolder,
   createNewVault,
   createNote,
+  importMarkdownNote,
   deleteEntry,
   getRecentVaults,
   getVaultSnapshot,
@@ -20,6 +21,8 @@ import {
   applyLinkEdits,
   quickCaptureAppend,
   pastePlainFromClipboard,
+  pickMarkdownFiles,
+  type OpenedMarkdown,
 } from '../ipc';
 import type { LinkUpdatePlan, RecentVault, TextEdit, VaultNode, VaultSnapshot } from '../types';
 import { appStorage } from '../appStorage';
@@ -110,6 +113,7 @@ class VaultStore {
   lastLinkUpdate = $state<ChangedNote[] | null>(null);
 
   vaultSnapshot = $state<VaultSnapshot | null>(null);
+  vaultGeneration = $state<number>();
   recentVaults = $state<RecentVault[]>([]);
   onboardingError = $state('');
   indexVersion = $state(0);
@@ -231,14 +235,15 @@ class VaultStore {
   }
 
   async openVaultByPath(path: string) {
-    if (tabsStore.vaultTransition) return;
+    if (tabsStore.vaultTransition) return null;
     tabsStore.vaultTransition = true;
     this.onboardingError = '';
     try {
-      if (!(await tabsStore.flushAllAutosaves())) return;
+      if (!(await tabsStore.flushAllAutosaves())) return null;
       const snap = await openVault(path);
       invalidateImagePreviews(snap.rootPath);
       this.vaultSnapshot = snap;
+      this.vaultGeneration = snap.generation;
       this.bumpIndexVersion();
       tabsStore.scratchpadMode = false;
       tabsStore.resetTabs(snap.generation);
@@ -255,12 +260,14 @@ class VaultStore {
         await tabsStore.openNoteInTab(firstFile.relPath);
       }
       clipboardStore.setStatus(m.status_opened_vault({ vault: snap.name, count: snap.noteCount }));
+      return snap;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.onboardingError = message;
       if (this.vaultSnapshot) {
         clipboardStore.setStatus(m.status_open_vault_failed({ error: message }));
       }
+      return null;
     } finally {
       tabsStore.vaultTransition = false;
     }
@@ -275,6 +282,7 @@ class VaultStore {
       const snap = await createNewVault(parentPath, vaultName);
       invalidateImagePreviews(snap.rootPath);
       this.vaultSnapshot = snap;
+      this.vaultGeneration = snap.generation;
       this.bumpIndexVersion();
       tabsStore.scratchpadMode = false;
       tabsStore.resetTabs(snap.generation);
@@ -311,6 +319,7 @@ class VaultStore {
       }
       invalidateImagePreviews('');
       this.vaultSnapshot = null;
+      this.vaultGeneration = undefined;
       this.pinnedPaths = [];
       this.bumpIndexVersion();
       tabsStore.scratchpadMode = false;
@@ -354,6 +363,85 @@ class VaultStore {
         m.status_create_note_failed({ error: err instanceof Error ? err.message : String(err) })
       );
       return null;
+    }
+  }
+
+  importing = $state(false);
+  importSource = $state<{ path: string; name: string } | null>(null);
+  private fileOpenQueue: Promise<void> = Promise.resolve();
+
+  async pickAndOpenMarkdown() {
+    try {
+      await this.openMarkdownDocuments(await pickMarkdownFiles(m.open_markdown()));
+    } catch (error) {
+      clipboardStore.setStatus(m.status_open_failed({ error: String(error) }));
+    }
+  }
+
+  openMarkdownDocuments(documents: OpenedMarkdown[]): Promise<void> {
+    const task = this.fileOpenQueue.then(async () => {
+      for (const doc of documents) {
+        if (!(await tabsStore.flushAllAutosaves())) return;
+        if (doc.vaultRoot && doc.relPath) {
+          if (this.vaultSnapshot?.rootPath !== doc.vaultRoot && !(await this.openVaultByPath(doc.vaultRoot))) return;
+          await tabsStore.openNoteInTab(doc.relPath);
+        } else {
+          if (this.vaultSnapshot) {
+            await this.switchVault();
+            if (this.vaultSnapshot) return;
+          }
+          tabsStore.scratchpadMode = false;
+          tabsStore.addStandaloneFile(doc.path, doc.name, doc.content);
+        }
+      }
+    });
+    this.fileOpenQueue = task.catch(error => {
+      clipboardStore.setStatus(m.status_open_failed({ error: String(error) }));
+    });
+    return this.fileOpenQueue;
+  }
+
+  async importStandaloneToVault(path: string) {
+    const source = this.importSource;
+    if (!source) return;
+    if (!(await tabsStore.flushAutosaveFor(source.path))) return;
+    const tab = tabsStore.openTabs.find(t => t.standalonePath === source.path);
+    if (!tab) return;
+    const file = new File([tab.content], source.name, { type: 'text/markdown' });
+    const destination = await this.openVaultByPath(path);
+    if (!destination) throw new Error(this.onboardingError || m.status_open_failed({error: path}));
+    this.importSource = null;
+    await this.importMarkdownFiles([file]);
+  }
+
+
+  async importMarkdownFiles(files: File[]) {
+    const target = this.vaultSnapshot;
+    const generation = this.vaultGeneration;
+    if (!target || generation === undefined || tabsStore.vaultTransition || this.importing) return;
+    this.importing = true;
+    let imported = 0;
+    const failures: string[] = [];
+    try {
+      for (const file of files) {
+        if (this.vaultSnapshot?.rootPath !== target.rootPath || this.vaultGeneration !== generation || tabsStore.vaultTransition) break;
+        try {
+          if (!/\.md$/i.test(file.name)) throw new Error(m.import_markdown_only());
+          const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
+          if (this.vaultGeneration !== generation || tabsStore.vaultTransition) break;
+          const [snapshot, doc] = await importMarkdownNote(file.name, content, generation);
+          if (this.vaultGeneration !== generation || tabsStore.vaultTransition) break;
+          this.vaultSnapshot = snapshot;
+          this.bumpIndexVersion();
+          tabsStore.addOrActivateCreatedDoc(doc.relPath, doc.title, doc.content);
+          imported++;
+        } catch (error) {
+          failures.push(`${file.name}: ${String(error)}`);
+        }
+      }
+      clipboardStore.setStatus(m.import_markdown_result({ count: imported }) + (failures.length ? ` ${failures.join('; ')}` : ''));
+    } finally {
+      this.importing = false;
     }
   }
 

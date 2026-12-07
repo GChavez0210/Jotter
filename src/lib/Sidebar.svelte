@@ -12,11 +12,14 @@
   import { designTokens } from './designTokens';
   import { maxSidebarWidth } from './layout';
   import { vaultStore } from './stores/vault.svelte';
+  import { aiStore } from './stores/ai.svelte';
   import { askStore } from './stores/ask.svelte';
   import type { LeftSidebarView, RecentVault, VaultNode, VaultSnapshot } from './types';
   import { validateEntryName } from './validation';
   import { NOTE_DRAG_TYPE, noteMoveDestination } from './noteMove';
   import { m, SLOT, splitSlots, trashName } from './i18n.svelte';
+
+  let importInput = $state<HTMLInputElement>();
 
   interface Props {
     snapshot: VaultSnapshot;
@@ -597,6 +600,18 @@
     {/if}
 
     <div class="sidebar-footer">
+      <input type="file" accept=".md" multiple hidden bind:this={importInput}
+        aria-label={m.import_markdown()}
+        onchange={(event) => {
+          const input = event.currentTarget;
+          const files = Array.from(input.files ?? []);
+          input.value = '';
+          void vaultStore.importMarkdownFiles(files);
+        }} />
+      <Button variant="subtle" disabled={vaultStore.importing} onclick={() => importInput?.click()}>
+        {m.import_markdown()}
+      </Button>
+      {#if aiStore.enabled}
       <Button
         variant="subtle"
         icon="sparkle"
@@ -607,6 +622,7 @@
       >
         {m.ask_title()}
       </Button>
+      {/if}
       <div class="sidebar-footer-row">
         <Button variant="primary" icon="note-pencil" class="new-note" onclick={() => startNewEntry('note', '')}>
           {m.common_new_note()} <kbd>{shortcutLabel('Ctrl N')}</kbd>

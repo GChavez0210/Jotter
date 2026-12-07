@@ -114,11 +114,11 @@
   {:else}
     <h1 class="title">{title}</h1>
   {/if}
-  {#if (tab && settingsStore.versionHistory) || onEdit}
+  {#if (tab && !tab.standalonePath && settingsStore.versionHistory) || onEdit}
     <details class="note-actions" bind:this={actions}>
       <summary onkeydown={handleActionKey}><Icon name="dots-three" size={16} />{m.note_actions()}</summary>
       <div class="action-list">
-        {#if tab && settingsStore.versionHistory}
+        {#if tab && !tab.standalonePath && settingsStore.versionHistory}
           <button type="button" onkeydown={handleActionKey} onclick={() => {
             closeActions();
             settingsStore.openVersionHistory(tab.relPath);
@@ -135,6 +135,7 @@
   {/if}
 </div>
 <div class="meta">
+  {#if tab?.standalonePath}<span class="meta-item">{m.standalone_file()}</span>{/if}
   {#if folder}
     <span class="meta-item"><Icon name="folder-simple" size={13} />{folder}</span>
   {/if}

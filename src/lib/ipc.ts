@@ -110,6 +110,23 @@ export async function createNote(
   });
 }
 
+export interface OpenedMarkdown {
+  path: string;
+  name: string;
+  content: string;
+  vaultRoot: string | null;
+  relPath: string | null;
+}
+
+export const pickMarkdownFiles = (title: string): Promise<OpenedMarkdown[]> => invoke('pick_markdown_files', { title });
+export const takeOpenedMarkdownFiles = (): Promise<OpenedMarkdown[]> => invoke('take_opened_markdown_files');
+export const saveStandaloneMarkdown = (path: string, content: string): Promise<void> => invoke('save_standalone_markdown', { path, content });
+export const listenMarkdownOpenRequested = (handler: () => void): Promise<UnlistenFn> => listen('markdown-open-requested', handler);
+
+export async function importMarkdownNote(fileName: string, content: string, vaultGeneration: number): Promise<[VaultSnapshot, NoteDocument]> {
+  return invoke('import_markdown_note', { fileName, content, vaultGeneration });
+}
+
 export async function saveNote(
   relPath: string,
   content: string,

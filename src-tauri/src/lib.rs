@@ -12,6 +12,7 @@ pub use jotter_core::link_update;
 pub use jotter_core::links;
 pub use jotter_core::md_scan;
 pub mod media_export;
+mod loose_files;
 pub mod pins;
 pub use jotter_core::platform;
 pub use jotter_core::recycle;
@@ -658,6 +659,41 @@ fn create_note(
     Ok((snapshot, doc))
 }
 
+#[tauri::command(async)]
+fn import_markdown_note(
+    state: State<'_, AppState>,
+    file_name: String,
+    content: String,
+    vault_generation: u64,
+) -> Result<(VaultSnapshot, NoteDocument), String> {
+    let _operation = state.vault_operation.lock_recover();
+    if vault_generation != state.vault_generation.load(Ordering::SeqCst) {
+        return Err("The vault changed before the file could be imported.".into());
+    }
+    let vault_root = require_active_vault(&state)?;
+    let _write_lock = jotter_core::vault_lock::VaultWriteLock::acquire(&app_data_dir_of(&state), &vault_root)?;
+    let (mut snapshot, doc) = vault::import_markdown_note(&vault_root, &file_name, &content)?;
+    snapshot.generation = Some(vault_generation);
+    record_self_write_content(&state.recent_self_writes, &doc.rel_path, &content);
+    reindex_note(&state, &vault_root, &doc.rel_path, Some(system_time_to_ms(SystemTime::now())));
+    Ok((snapshot, doc))
+}
+
+#[tauri::command]
+async fn pick_markdown_files(app: AppHandle, title: String) -> Result<Vec<loose_files::OpenedMarkdown>, String> {
+    loose_files::pick(app, title).await
+}
+
+#[tauri::command(async)]
+fn take_opened_markdown_files(app: AppHandle) -> Result<Vec<loose_files::OpenedMarkdown>, String> {
+    loose_files::drain(&app)
+}
+
+#[tauri::command(async)]
+fn save_standalone_markdown(app: AppHandle, path: String, content: String) -> Result<(), String> {
+    loose_files::save(&app, &path, &content)
+}
+
 #[derive(serde::Deserialize)]
 struct ExpectedNoteContent {
     content: Option<String>,
@@ -677,22 +713,11 @@ fn save_note(
     }
     let vault_root = require_active_vault(&state)?;
     let write_lock = jotter_core::vault_lock::VaultWriteLock::acquire(&app_data_dir_of(&state), &vault_root)?;
-    let Some((doc, changed)) = crate::vault::save_vault_note_if_current(
-        &vault_root, &rel_path, expected.content.as_deref(), &content,
-    )? else {
-        return Ok(None);
-    };
-    if changed && state.version_history.load(Ordering::Relaxed) {
-        if let Some(previous) = expected.content.as_deref() {
-            let _ = crate::versions::snapshot(
-                &versions_dir(&state, &vault_root),
-                &doc.rel_path,
-                previous,
-                system_time_to_ms(SystemTime::now()),
-                crate::versions::SNAPSHOT_INTERVAL_MS,
-            );
-        }
-    }
+    let history = state.version_history.load(Ordering::Relaxed)
+        .then(|| versions_dir(&state, &vault_root));
+    let (doc, changed) = crate::vault::save_local_vault_note(
+        &vault_root, &rel_path, &content, expected.content.as_deref(), history.as_deref(),
+    )?;
     if changed {
         record_self_write_content(&state.recent_self_writes, &doc.rel_path, &content);
         drop(write_lock);
@@ -1963,10 +1988,14 @@ pub fn run() {
 
     let search_idx = VaultSearchIndex::new().expect("Failed to initialize Tantivy search index");
 
-    let builder = tauri::Builder::default();
+    let loose_files = loose_files::LooseFiles::default();
+    loose_files.queue(std::env::args_os().skip(1).map(PathBuf::from), &std::env::current_dir().unwrap_or_default());
+    let builder = tauri::Builder::default().manage(loose_files);
     // Single instance must be the first plugin, so a second launch exits before it builds state.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+        app.state::<loose_files::LooseFiles>().queue(args.into_iter().skip(1).map(PathBuf::from), Path::new(&cwd));
+        let _ = app.emit_to("main", "markdown-open-requested", ());
         crate::tray::show_main_window(app);
     }));
 
@@ -2028,6 +2057,10 @@ pub fn run() {
             remove_recent_vault_entry,
             read_note,
             create_note,
+            import_markdown_note,
+            save_standalone_markdown,
+            take_opened_markdown_files,
+            pick_markdown_files,
             save_note,
             create_folder,
             rename_entry,
@@ -2106,8 +2139,18 @@ pub fn run() {
             check_for_update,
             install_update
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Jotter Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building Jotter Tauri application")
+        .run(|_app, _event| {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            if let tauri::RunEvent::Opened { urls } = _event {
+                _app.state::<loose_files::LooseFiles>().queue(
+                    urls.into_iter().filter_map(|url| url.to_file_path().ok()), Path::new("/"),
+                );
+                let _ = _app.emit_to("main", "markdown-open-requested", ());
+                crate::tray::show_main_window(_app);
+            }
+        });
 }
 
 /// What the main window remembers between launches: its size, its position, and whether it was

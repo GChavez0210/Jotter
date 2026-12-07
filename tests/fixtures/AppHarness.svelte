@@ -9,11 +9,11 @@
   import { tabsStore } from '../../src/lib/stores/tabs.svelte';
   import { vaultStore } from '../../src/lib/stores/vault.svelte';
   import type { VaultNode } from '../../src/lib/types';
-  import { control, versionControl, updateControl, backupControl, askControl, aiControl, accessControl, folderControl } from '../ipc.mock';
+  import { standaloneControl, importControl, control, versionControl, updateControl, backupControl, askControl, aiControl, accessControl, folderControl } from '../ipc.mock';
   import { aiStore } from '../../src/lib/stores/ai.svelte';
   import { askStore } from '../../src/lib/stores/ask.svelte';
   import { updateStore } from '../../src/lib/stores/updates.svelte';
-  Object.assign(window, { __review: { i18n, vaultStore, tabsStore, settingsStore, control, versionControl, updateStore, updateControl, backupControl, askControl, aiControl, aiStore, askStore, accessControl, folderControl } });
+  Object.assign(window, { __review: { standaloneControl, importControl, i18n, vaultStore, tabsStore, settingsStore, control, versionControl, updateStore, updateControl, backupControl, askControl, aiControl, aiStore, askStore, accessControl, folderControl } });
 
   const NOTE = `# Audit\n\nA paragraph with a [[Wiki link]] and a #tag.\n\n- [ ] A task 📅 2026-12-01\n\n| Column | Value |\n| --- | --- |\n| One | 1 |\n`;
 
@@ -26,7 +26,8 @@
     file('Journal.md', 'Journal.md'),
   ];
 
-  vaultStore.vaultSnapshot = { rootPath: '/vault', name: 'vault', tree, noteCount: 2 };
+  vaultStore.vaultGeneration = 1;
+  vaultStore.vaultSnapshot = { generation: 1, rootPath: '/vault', name: 'vault', tree, noteCount: 2 };
   tabsStore.openTabs = [
     { relPath: 'Work/Audit.md', title: 'Audit', content: NOTE, savedContent: NOTE, dirty: false, externalChangePending: false },
     { relPath: 'Journal.md', title: 'Journal', content: '# Journal\n', savedContent: '# Journal\n', dirty: true, externalChangePending: false },

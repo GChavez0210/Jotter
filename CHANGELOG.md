@@ -4,6 +4,24 @@ All notable changes to Jotter are listed here, newest first. The format follows 
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-07
+
+### Added
+
+- Open standalone Markdown files without a vault from the file picker, the operating system, or `Ctrl+Shift+O`. Edits save to the original file. Files inside a known vault open in that vault.
+- Import Markdown files through the sidebar or drag and drop. Dropped files require confirmation and name the destination vault. Imports preserve originals and add a suffix instead of overwriting existing notes.
+- Standalone files offer **Import to vault**, with a choice of recent vaults or another folder.
+
+### Changed
+
+- Local editor changes take priority over delayed sync updates for as long as the edited tab stays open, including after autosave. Conflicting disk text is preserved in version history when enabled and available.
+
+### Fixed
+
+- Upgrade `serde_json` to 1.0.157 to address RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+- Turning AI off hides Ask your vault, editor AI actions, command palette entries, and AI configuration controls. The enable switch remains available in Settings.
+- External updates no longer interrupt local typing with a reload prompt. Reads in progress recheck local edits before replacing editor content.
+
 ## [0.8.2] - 2026-12-06
 
 ### Changed

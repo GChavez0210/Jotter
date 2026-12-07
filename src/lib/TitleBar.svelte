@@ -26,7 +26,7 @@
   let maximized = $state(false);
 
   let hasEditor = $derived(Boolean(tabsStore.activeTab) || tabsStore.scratchpadMode);
-  let showTabs = $derived(Boolean(vaultStore.vaultSnapshot) && tabsStore.openTabs.length > 0);
+  let showTabs = $derived(tabsStore.openTabs.length > 0);
   let focusedTabPath = $state<string | null>(null);
   let tabStopPath = $derived(
     tabsStore.openTabs.some((tab) => tab.relPath === focusedTabPath)
@@ -192,6 +192,13 @@
   <div class="drag" data-tauri-drag-region></div>
 
   <div class="tools">
+    <IconButton icon="file-text" label={m.open_markdown()} tooltip={`${m.open_markdown()} (${shortcutLabel('Ctrl+Shift+O')})`} onclick={() => void vaultStore.pickAndOpenMarkdown()} />
+    {#if tabsStore.activeTab?.standalonePath}
+      <Button variant="subtle" onclick={() => {
+        const tab = tabsStore.activeTab;
+        if (tab?.standalonePath) vaultStore.importSource = {path: tab.standalonePath, name: tab.standalonePath.replace(/\\/g, '/').split('/').pop()!};
+      }}>{m.import_to_vault()}</Button>
+    {/if}
     {#if settingsStore.focusMode !== 'off'}
       <Button variant="subtle" icon="arrows-in-simple" onclick={() => settingsStore.exitFocusMode()}>
         {m.titlebar_exit_focus()}

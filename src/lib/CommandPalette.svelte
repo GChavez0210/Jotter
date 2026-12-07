@@ -314,12 +314,12 @@
       label: m.cmd_fmt_table(),
       action: () => onFormat('table'),
     },
-    {
+    ...(vaultStore.vaultSnapshot ? [{
       id: 'fmt-extract',
       category: m.cmd_cat_format(),
       label: m.extract_command(),
       action: onExtractSelection,
-    },
+    }] : []),
     {
       id: 'table-format',
       category: m.cmd_cat_format(),
@@ -564,7 +564,7 @@
         ]
       : []),
     // AI, when a note is open
-    ...(tabsStore.activeTab || tabsStore.scratchpadMode
+    ...(aiStore.enabled && (tabsStore.activeTab || tabsStore.scratchpadMode)
       ? [
           {
             id: 'ai-rewrite',
@@ -586,7 +586,7 @@
           },
         ]
       : []),
-    ...(vaultStore.vaultSnapshot
+    ...(aiStore.enabled && vaultStore.vaultSnapshot
       ? [
           {
             id: 'ask-vault',
@@ -597,12 +597,13 @@
           },
         ]
       : []),
-    {
+    ...(aiStore.enabled ? [{
       id: 'ai-settings',
       category: m.cmd_cat_ai(),
       label: m.cmd_ai_settings(),
       action: () => settingsStore.openSettings('ai'),
-    },
+    }] : []),
+    { id: 'open-markdown', category: m.cmd_cat_vault(), label: m.open_markdown(), shortcut: shortcutLabel('Ctrl+Shift+O'), action: () => void vaultStore.pickAndOpenMarkdown() },
     // Export & Settings
     {
       id: 'export-html',

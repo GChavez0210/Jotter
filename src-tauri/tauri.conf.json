@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Jotter",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "identifier": "com.jotter.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -67,6 +67,7 @@
       "../node_modules/dictionary-it/index.dic": "dictionaries/it/index.dic",
       "../node_modules/dictionary-it/license": "dictionaries/it/LICENSE"
     },
+    "fileAssociations": [{ "ext": ["md"], "name": "Markdown", "description": "Markdown document", "role": "Editor", "mimeType": "text/markdown" }],
     "publisher": "Jotter",
     "shortDescription": "Desktop Markdown notes compatible with Obsidian vaults",
     "category": "Productivity",

@@ -1,6 +1,6 @@
 [package]
 name = "jotter-core"
-version = "0.8.2"
+version = "0.8.3"
 description = "Vault logic shared by the Jotter app and its command-line tool"
 authors = ["Jotter Contributors"]
 license = "MIT"
@@ -11,7 +11,7 @@ name = "jotter_core"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 dirs = "7"
 comrak = { version = "0.31", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }

@@ -1236,5 +1236,16 @@
   "ask_example_tasks": "What open tasks are mentioned in these notes?",
   "right_panel_note_short": "Note",
   "first_run_explanation": "A vault is a folder of Markdown files on your computer. Create one for your notes, or open an existing folder.",
-  "right_panel_trash_short": "Trash"
+  "right_panel_trash_short": "Trash",
+  "import_markdown": "Import .md files",
+  "import_markdown_only": "Only Markdown (.md) files can be imported.",
+  "import_markdown_result": "Imported {count} file(s).",
+  "open_markdown": "Open .md file",
+  "import_to_vault": "Import to vault",
+  "import_choose_vault": "Choose a vault for {name}. A copy will be imported; the original file stays in place.",
+  "import_drop_title": "Import dropped files?",
+  "import_drop_description": "Import {count} file(s) into {vault}? Files will be copied to the vault root. Originals stay in place; existing notes will not be overwritten.",
+  "import_confirm": "Import",
+  "standalone_file": "File outside a vault",
+  "open_markdown_description": "View or edit a Markdown file without adding it to a vault."
 }

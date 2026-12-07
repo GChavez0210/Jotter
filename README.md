@@ -28,6 +28,12 @@ When a vault is open, pasting an image from the system clipboard (such as a scre
 
 ## Writing and Organizing
 
+### Opening and importing Markdown
+
+Click **Open .md file** or press `Ctrl+Shift+O` to view or edit a file. Files outside the vaults in **Recent vaults** open without a vault and autosave to their original location. Opening a file does not import it. Use **Import to vault** to copy it to a recent vault or browse for another vault folder.
+
+With a vault open, use **Import .md files** in the sidebar or drop files onto the app. Dropping files asks for confirmation and names the destination vault. Imports copy files to the vault root and add a numeric suffix when a name already exists. The source files stay in place.
+
 ### Moving Notes
 In the sidebar's **Folders** view, drag a note onto a folder to move it there. Drop it on the vault name above the tree to move it back to the root. Jotter saves pending edits first, keeps open tabs on the moved note, and refuses to replace another file with the same name.
 
@@ -120,7 +126,7 @@ The Notes sidebar can list notes by tag instead of by folder. Click **Tags & lin
 With a vault open and no note open, Jotter shows a Home page of note cards: recently opened, recently edited, new, most linked notes, and a daily **Rediscover** pick from notes untouched for three months. A note appears only in the first section that matches it. Click the gear to customize: rename, reorder, hide, or remove sections, set each one's card count and sort order, limit it to a folder or tag, or add a section for a tag. Each vault keeps its own layout. Turn the Home page off in **Settings → Vault**.
 
 ### Syncing Through a Cloud Folder
-To use a vault on several computers, keep the vault folder inside a folder your sync client manages: Dropbox, OneDrive, Google Drive, or Box. Jotter reads and writes plain files, and it reloads notes that change on disk.
+To use a vault on several computers, keep the vault folder inside a folder your sync client manages: Dropbox, OneDrive, Google Drive, or Box. Jotter reads and writes plain files. Tabs you have not edited reload external changes. After you edit a note, the editor's local text takes priority for as long as that tab stays open, including after autosave. A delayed sync copy does not interrupt typing with a reload prompt. When version history is enabled and available, Jotter preserves the conflicting disk text there before saving the local text.
 
 1. Move or create the vault inside the synced folder, such as `C:\Users\you\Dropbox\Notes`.
 2. Keep the vault available offline. In OneDrive, right-click the vault folder and choose **Always keep on this device**. In Google Drive for desktop, choose **Available offline**. In Dropbox, choose **Make available offline**. Online-only files make search and backlinks wait for downloads.

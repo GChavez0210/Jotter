@@ -26,8 +26,28 @@ export const caldavSync = async (_url: string, _username: string) => ({createdOr
 export const saveNote = (path: string, content: string, vaultGeneration?: number, expectedContent?: string | null) =>
   control.save(path, content, vaultGeneration, expectedContent);
 export const readNote = (path: string) => control.read(path);
-export const openVault = async () => {control.openCalls++; return {rootPath:'B',name:'B',tree:[],noteCount:0};};
+export const openVault = async () => {control.openCalls++; return {generation: 2, rootPath:'B',name:'B',tree:[],noteCount:0};};
 export const closeVault = async () => {control.closeCalls++;};
+export const standaloneControl = {
+  picked: [] as import('../src/lib/ipc').OpenedMarkdown[],
+  pending: [] as import('../src/lib/ipc').OpenedMarkdown[],
+  saves: [] as {path: string; content: string}[],
+};
+export const pickMarkdownFiles = async () => standaloneControl.picked;
+export const takeOpenedMarkdownFiles = async () => standaloneControl.pending.splice(0);
+export const listenMarkdownOpenRequested = async (_handler: () => void) => () => {};
+export const saveStandaloneMarkdown = async (path: string, content: string) => { standaloneControl.saves.push({path, content}); };
+export const importControl = {
+  calls: [] as { name: string; content: string; generation: number }[],
+  run: async (name: string, content: string, generation: number) => {
+    const [snapshot, doc] = await createControl.create(name, content);
+    return [{ ...snapshot, rootPath: '/vault', generation }, doc] as [import('../src/lib/types').VaultSnapshot, import('../src/lib/types').NoteDocument];
+  },
+};
+export const importMarkdownNote = (name: string, content: string, generation: number) => {
+  importControl.calls.push({ name, content, generation });
+  return importControl.run(name, content, generation);
+};
 export const createFolder = async () => {};
 export const createNewVault = openVault;
 export const createControl = {
