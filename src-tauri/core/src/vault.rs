@@ -559,6 +559,36 @@ pub fn rename_vault_entry(
     })
 }
 
+/// Renames a vault entry and moves what follows it: the version history and the AI note
+/// selection. Returns the rename result and the AI selection after the move.
+///
+/// The files have moved once the rename succeeds, so a failure in what follows is logged and
+/// does not fail the rename. The desktop and the CLI both rely on that, which is why they
+/// share this operation.
+pub fn rename_with_history(
+    vault_root: &Path,
+    versions_dir: &Path,
+    app_data_dir: &Path,
+    history_root: &Path,
+    old_rel_path: &str,
+    new_rel_path: &str,
+) -> Result<(RenameEntryResult, crate::ai_access::AccessRules), String> {
+    let renamed = rename_vault_entry(vault_root, old_rel_path, new_rel_path)?;
+    if let Err(error) =
+        crate::versions::rename(versions_dir, &renamed.old_rel_path, &renamed.new_rel_path)
+    {
+        eprintln!("Cannot move version history after rename: {error}");
+    }
+    let rules = crate::ai_access::AccessRules::update(app_data_dir, history_root, |rules| {
+        rules.rename(&renamed.old_rel_path, &renamed.new_rel_path)
+    })
+    .unwrap_or_else(|error| {
+        eprintln!("Cannot move the AI note selection: {error}");
+        crate::ai_access::AccessRules::default()
+    });
+    Ok((renamed, rules))
+}
+
 /// Sends a note or folder inside `vault_root` to the system trash via the `trash` crate.
 pub fn delete_vault_entry(vault_root: &Path, rel_path: &str) -> Result<VaultSnapshot, String> {
     let (abs_path, clean_rel) = resolve_safe_vault_path(vault_root, rel_path)?;

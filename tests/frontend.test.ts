@@ -16,9 +16,11 @@ import assert from 'node:assert/strict';
 import { EditorState } from '@codemirror/state';
 import { tabsStore } from '../src/lib/stores/tabs.svelte';
 import { vaultStore, fillDailyTemplate } from '../src/lib/stores/vault.svelte';
-import { control, createControl, captureControl } from './ipc.mock';
+import { clipboardStore } from '../src/lib/stores/clipboard.svelte';
+import { control, createControl, captureControl, agentRenameControl } from './ipc.mock';
 import { appStorage } from '../src/lib/appStorage';
 import { PENDING_EXTRACTION_KEY, buildExtractedNote, extractionChange, hasLinkUnsafeChars, linkTargetFor, parsePendingExtraction, splitPadding, suggestExtractName } from '../src/lib/extractNote';
+import { listPendingOps, parsePendingOps, recordPendingOp, removePendingOp } from '../src/lib/pendingOps';
 import { pinControl } from './ipc.mock';
 import { activeHeadingIndex, hasMatchingTitleHeading, outlineDepths, parseOutline } from '../src/lib/outline';
 import { captureEditorOperation } from '../src/lib/editorOperations';
@@ -55,7 +57,8 @@ import { createTableExtension, displayWidth, parseTableAt, splitRow, tableComman
 import { fillTemplate, findTemplatePrompts, listTemplates, noteStamp, templateUsesClipboard } from '../src/lib/templates';
 import { CapturePlanError, INBOX_PROFILE_ID, MAX_PROFILES, isProfilesValue, planCapture, presetProfile, readProfiles, type CapturePresetKind, type CaptureProfile } from '../src/lib/captureProfiles';
 import { captureEdit, normalizeCaptureNote } from '../src/lib/quickCapture';
-import { editsMatch, reverseEdits } from '../src/lib/linkUpdates';
+import { editsMatch, reverseEdits, setOpenNoteEditApplier } from '../src/lib/linkUpdates';
+import { linkControl } from './ipc.mock';
 import { collectCheckableWords, findCheckableWords, matchDictionaries, resolveNoteLanguages } from '../src/lib/spellcheck';
 import { invalidateImagePreviews, cachedImage, rememberImage, imagePreviewEpoch } from '../src/lib/imagePreviewCache';
 import { buildAccessTree } from '../src/lib/aiAccessTree';
@@ -2055,7 +2058,7 @@ test('extraction writes the note first and replaces the selection only after tha
   createControl.create = async (path, content) => {
     order.push('create');
     // The recovery record is already stored while the note is being written.
-    assert.ok(parsePendingExtraction(appStorage.getItem(PENDING_EXTRACTION_KEY)));
+    assert.deepEqual(listPendingOps().map((op) => op.kind), ['extract']);
     return [
       { rootPath: 'V', name: 'V', tree: [{ name: 'Moved.md', relPath: path, kind: 'file', modifiedMs: 0, createdMs: 0, children: [] }], noteCount: 1 },
       { relPath: path, title: path, content: content ?? '' },
@@ -2064,7 +2067,7 @@ test('extraction writes the note first and replaces the selection only after tha
   const result = await vaultStore.extractToNote(extractArgs((link) => { order.push(`apply ${link}`); return true; }));
   assert.deepEqual(order, ['create', 'apply [[Moved]]']);
   assert.deepEqual(result, { path: 'Notes/Moved.md', replaced: true });
-  assert.equal(appStorage.getItem(PENDING_EXTRACTION_KEY), null);
+  assert.equal(listPendingOps().length, 0);
 }));
 
 test('a note that cannot be created leaves the source untouched', async () => withMemoryStorage(async () => {
@@ -2076,7 +2079,7 @@ test('a note that cannot be created leaves the source untouched', async () => wi
     /disk full/
   );
   assert.equal(applied, false);
-  assert.equal(appStorage.getItem(PENDING_EXTRACTION_KEY), null);
+  assert.equal(listPendingOps().length, 0);
 }));
 
 test('a note whose text cannot be confirmed leaves the source untouched', async () => withMemoryStorage(async () => {
@@ -2106,13 +2109,67 @@ test('extraction refuses a name that already exists before writing anything', as
   assert.equal(createControl.calls.length, 0);
 }));
 
-test('an extraction cut short by a crash is reported once and forgotten', () => withMemoryStorage(() => {
+test('an extraction cut short by a crash is reported once and forgotten', async () => withMemoryStorage(async () => {
   resetExtractionState();
+  // The legacy single-operation record from earlier versions is still reported.
   appStorage.setItem(PENDING_EXTRACTION_KEY, JSON.stringify({ source: 'A.md', dest: 'B.md', startedMs: 1 }));
-  vaultStore.reportInterruptedExtraction();
+  await vaultStore.reportInterruptedOperations();
   assert.equal(appStorage.getItem(PENDING_EXTRACTION_KEY), null);
   assert.equal(parsePendingExtraction('{"source":1}'), null);
   assert.equal(parsePendingExtraction('nope'), null);
+}));
+
+test('a journal record from a cut-short operation is reported once and forgotten', async () => withMemoryStorage(async () => {
+  resetExtractionState();
+  recordPendingOp({ kind: 'linkUpdate', from: 'Old.md', to: 'New.md' });
+  await vaultStore.reportInterruptedOperations();
+  assert.equal(listPendingOps().length, 0);
+  // An unknown kind or a malformed record is ignored, not reported.
+  appStorage.setItem('jotter.pendingOps', JSON.stringify({ nope: { startedMs: 1 } }));
+  appStorage.setItem('jotter.pendingOps', JSON.stringify({ linkUndo: { startedMs: 'no' } }));
+  await vaultStore.reportInterruptedOperations();
+  assert.equal(listPendingOps().length, 0);
+  // A record older than a day does not report.
+  recordPendingOp({ kind: 'import', vault: 'V' });
+  appStorage.setItem('jotter.pendingOps', JSON.stringify({ import: { kind: 'import', vault: 'V', startedMs: Date.now() - 25 * 60 * 60 * 1000 } }));
+  await vaultStore.reportInterruptedOperations();
+  assert.equal(listPendingOps().length, 0);
+  assert.equal(parsePendingOps('nope').length, 0);
+}));
+
+test('a rename the CLI left unfinished is reported once when its vault opens', async () => {
+  const previousPending = agentRenameControl.pending;
+  try {
+    tabsStore.resetTabs();
+    agentRenameControl.pending = { from: 'Old.md', to: 'New.md' };
+    await vaultStore.openVaultByPath('B');
+    assert.match(clipboardStore.statuses.at(-1) ?? '', /Old\.md/);
+    assert.match(clipboardStore.statuses.at(-1) ?? '', /New\.md/);
+    assert.equal(agentRenameControl.pending, null);
+    // The record is gone, so reopening does not report again.
+    await vaultStore.openVaultByPath('B');
+    assert.doesNotMatch(clipboardStore.statuses.at(-1) ?? '', /New\.md/);
+  } finally {
+    agentRenameControl.pending = previousPending;
+    tabsStore.resetTabs();
+  }
+});
+
+test('recording and removing an operation keeps one slot per kind', () => withMemoryStorage(() => {
+  recordPendingOp({ kind: 'import', vault: 'V' });
+  recordPendingOp({ kind: 'linkUndo', count: 4 });
+  recordPendingOp({ kind: 'import', vault: 'V2' });
+  const ops = listPendingOps();
+  assert.deepEqual(ops.map((op) => op.kind).sort(), ['import', 'linkUndo']);
+  removePendingOp('import');
+  assert.deepEqual(listPendingOps().map((op) => op.kind), ['linkUndo']);
+  removePendingOp('import');
+  removePendingOp('linkUndo');
+  assert.equal(listPendingOps().length, 0);
+  appStorage.setItem('jotter.pendingOps', '[]');
+  recordPendingOp({ kind: 'import', vault: 'After malformed data' });
+  assert.equal(listPendingOps().length, 1);
+  removePendingOp('import');
 }));
 
 
@@ -2123,7 +2180,7 @@ test('extraction rejects unsafe destination folders before creating a note or re
     await assert.rejects(vaultStore.extractToNote({ ...extractArgs(() => { applied = true; return true; }), folder: `Projects${char}2026` }));
     assert.equal(createControl.calls.length, 0);
     assert.equal(applied, false);
-    assert.equal(appStorage.getItem(PENDING_EXTRACTION_KEY), null);
+    assert.equal(listPendingOps().length, 0);
   }
 }));
 
@@ -2132,7 +2189,7 @@ test('extraction rejects an unsafe backlink before writing and permits disabling
   const args = { ...extractArgs(() => true), sourceRel: 'Notes/Source#2026.md' };
   await assert.rejects(vaultStore.extractToNote(args));
   assert.equal(createControl.calls.length, 0);
-  assert.equal(appStorage.getItem(PENDING_EXTRACTION_KEY), null);
+  assert.equal(listPendingOps().length, 0);
   assert.equal((await vaultStore.extractToNote({ ...args, backLink: false })).replaced, true);
 }));
 
@@ -2354,6 +2411,440 @@ test('capture forwards compact appends through the IPC mock', async () => {
     captureControl.compact = previousCompact;
   }
 });
+
+test('a capture entry reaches a background tab through autosave, not a racing disk append', async () => {
+  const previousTabs = tabsStore.openTabs;
+  const previousCompact = [...captureControl.compact];
+  const writes: string[] = [];
+  const { save } = control;
+  control.save = async (path, content) => { writes.push(content); return { relPath: path, title: path, content }; };
+  try {
+    tabsStore.resetTabs(1);
+    // The inbox note is open in a background tab: clean, already saved once.
+    tabsStore.openTabs = [{ relPath: 'Inbox.md', title: 'Inbox', content: '# Inbox\n\nsaved text', savedContent: '# Inbox\n\nsaved text', dirty: false, externalChangePending: false }];
+    tabsStore.activeTabPath = null;
+    await vaultStore.captureEntry('Inbox.md', 'new entry');
+    await tabsStore.flushAutosaveFor('Inbox.md');
+    assert.deepEqual(writes, ['# Inbox\n\nsaved text\n\nnew entry\n']);
+    assert.equal(tabsStore.openTabs[0].dirty, false);
+    assert.equal(tabsStore.openTabs[0].content, '# Inbox\n\nsaved text\n\nnew entry\n');
+    assert.deepEqual(captureControl.compact, []);
+  } finally {
+    control.save = save;
+    tabsStore.openTabs = previousTabs;
+    captureControl.compact = previousCompact;
+  }
+});
+
+test('a capture entry still reaches its open tab when no editor is registered', async () => {
+  const previousTabs = tabsStore.openTabs;
+  const previousCompact = [...captureControl.compact];
+  const writes: string[] = [];
+  const { save } = control;
+  control.save = async (path, content) => { writes.push(content); return { relPath: path, title: path, content }; };
+  try {
+    tabsStore.resetTabs(1);
+    // The note is the active tab, but no editor component is mounted in this test, so the
+    // in-editor apply refuses and the entry goes through the tab store instead of disk.
+    tabsStore.openTabs = [{ relPath: 'Inbox.md', title: 'Inbox', content: '# Inbox\n\nsaved text', savedContent: '# Inbox\n\nsaved text', dirty: false, externalChangePending: false }];
+    tabsStore.activeTabPath = 'Inbox.md';
+    await vaultStore.captureEntry('Inbox.md', 'new entry');
+    await tabsStore.flushAutosaveFor('Inbox.md');
+    assert.deepEqual(writes, ['# Inbox\n\nsaved text\n\nnew entry\n']);
+    assert.equal(tabsStore.openTabs[0].content, '# Inbox\n\nsaved text\n\nnew entry\n');
+    assert.deepEqual(captureControl.compact, []);
+  } finally {
+    control.save = save;
+    tabsStore.openTabs = previousTabs;
+    captureControl.compact = previousCompact;
+  }
+});
+
+// Mutation audit regressions -------------------------------------------------------------
+
+test('audit: capture preserves dirty text and two back-to-back entries during an in-flight save', async () => {
+  const previousSave = control.save;
+  const previousCompact = [...captureControl.compact];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const writes: string[] = [];
+  try {
+    tabsStore.resetTabs(1);
+    tabsStore.openTabs = [{ relPath: 'Inbox.md', title: 'Inbox', content: 'unsaved typing', savedContent: 'old', dirty: true, externalChangePending: false }];
+    control.save = async (path, content) => {
+      writes.push(content);
+      if (writes.length === 1) await gate;
+      return { relPath: path, title: path, content };
+    };
+    const saving = tabsStore.flushAutosaveFor('Inbox.md');
+    await Promise.all([
+      vaultStore.captureEntry('Inbox.md', 'first'),
+      vaultStore.captureEntry('Inbox.md', 'second'),
+    ]);
+    release();
+    await saving;
+    await tabsStore.flushAllAutosaves();
+    assert.deepEqual(writes, ['unsaved typing', 'unsaved typing\n\nfirst\n\nsecond\n']);
+    assert.equal(tabsStore.openTabs[0].dirty, false);
+    assert.deepEqual(captureControl.compact, previousCompact);
+  } finally {
+    release();
+    tabsStore.resetTabs();
+    control.save = previousSave;
+    captureControl.compact = previousCompact;
+  }
+});
+
+test('audit: capture uses the registered editor for either pane and preserves synchronous typing', async () => {
+  try {
+    tabsStore.resetTabs(1);
+    tabsStore.activeTabPath = 'Other.md';
+    tabsStore.openTabs = [{ relPath: 'Inbox.md', title: 'Inbox', content: 'typing', savedContent: 'old', dirty: true, externalChangePending: false }];
+    let editorText = 'typing';
+    setOpenNoteEditApplier((path, edits) => {
+      assert.equal(path, 'Inbox.md');
+      assert.equal(editsMatch({ length: editorText.length, sliceString: (from, to) => editorText.slice(from, to) }, edits), true);
+      editorText = editorText.slice(0, edits[0].from) + edits[0].insert;
+      tabsStore.handleEditorDocChange(path, editorText);
+      return true;
+    });
+    await vaultStore.captureEntry('Inbox.md', 'capture');
+    assert.equal(editorText, 'typing\n\ncapture\n');
+    await tabsStore.flushAllAutosaves();
+  } finally {
+    setOpenNoteEditApplier(null);
+    tabsStore.resetTabs();
+  }
+});
+
+test('audit: a target opened during the pre-append flush must not receive a disk append', async () => {
+  const previousSave = control.save;
+  const previousCompact = [...captureControl.compact];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    tabsStore.resetTabs(1);
+    captureControl.compact.length = 0;
+    tabsStore.openTabs = [{ relPath: 'Other.md', title: 'Other', content: 'dirty', savedContent: '', dirty: true, externalChangePending: false }];
+    control.save = async (path, content) => {
+      if (path === 'Other.md') await gate;
+      return { relPath: path, title: path, content };
+    };
+    const capture = vaultStore.captureEntry('Inbox.md', 'entry');
+    tabsStore.openTabs = [...tabsStore.openTabs, { relPath: 'Inbox.md', title: 'Inbox', content: 'local', savedContent: 'local', dirty: false, locallyEdited: true, externalChangePending: false }];
+    release();
+    await capture;
+    await tabsStore.flushAllAutosaves();
+    assert.deepEqual(captureControl.compact, [], 'the target now has an open tab');
+    assert.equal(tabsStore.openTabs[1].content, 'local\n\nentry\n');
+  } finally {
+    release();
+    tabsStore.resetTabs();
+    control.save = previousSave;
+    captureControl.compact = previousCompact;
+  }
+});
+
+test('capture serializes a closed-note append with a tab opened while IPC is pending', async () => {
+  const previousRead = control.read;
+  const previousAppend = captureControl.append;
+  const previousCompact = [...captureControl.compact];
+  let release!: () => void;
+  let started!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const writing = new Promise<void>(resolve => { started = resolve; });
+  let disk = 'before';
+  let reads = 0;
+  try {
+    tabsStore.resetTabs(1);
+    captureControl.append = async (path, text) => {
+      started();
+      await gate;
+      disk += `\n\n${text}\n`;
+      return path;
+    };
+    control.read = async path => { reads++; return { relPath: path, title: path, content: disk }; };
+    const capture = vaultStore.captureEntry('Inbox.md', 'entry');
+    await writing;
+    const opening = tabsStore.loadTab('Inbox.md');
+    assert.equal(reads, 0);
+    release();
+    await Promise.all([capture, opening]);
+    assert.equal(reads, 1);
+    assert.equal(tabsStore.openTabs[0].content, 'before\n\nentry\n');
+  } finally {
+    release();
+    control.read = previousRead;
+    captureControl.append = previousAppend;
+    captureControl.compact = previousCompact;
+    tabsStore.resetTabs();
+  }
+});
+
+test('capture waits for an in-flight tab read and then edits that tab instead of disk', async () => {
+  const previousRead = control.read;
+  const previousCompact = [...captureControl.compact];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    tabsStore.resetTabs(1);
+    captureControl.compact.length = 0;
+    control.read = async path => {
+      await gate;
+      return { relPath: path, title: path, content: 'loaded' };
+    };
+    const opening = tabsStore.loadTab('Inbox.md');
+    const capture = vaultStore.captureEntry('Inbox.md', 'entry');
+    release();
+    await Promise.all([opening, capture]);
+    await tabsStore.flushAllAutosaves();
+    assert.equal(tabsStore.openTabs[0].content, 'loaded\n\nentry\n');
+    assert.deepEqual(captureControl.compact, []);
+  } finally {
+    release();
+    control.read = previousRead;
+    captureControl.compact = previousCompact;
+    tabsStore.resetTabs();
+  }
+});
+
+test('capture refuses a mounted editor rejection without mutating its tab or disk', async () => {
+  const previousCompact = [...captureControl.compact];
+  try {
+    tabsStore.resetTabs(1);
+    tabsStore.openTabs = [{ relPath: 'Inbox.md', title: 'Inbox', content: 'unchanged', savedContent: 'unchanged', dirty: false, externalChangePending: false }];
+    setOpenNoteEditApplier(() => false, () => true);
+    await assert.rejects(vaultStore.captureEntry('Inbox.md', 'entry'));
+    assert.equal(tabsStore.openTabs[0].content, 'unchanged');
+    assert.equal(tabsStore.addCaptureToTab('Inbox.md', captureEdit('unchanged', 'entry')!), false);
+    assert.deepEqual(captureControl.compact, previousCompact);
+  } finally {
+    setOpenNoteEditApplier(null);
+    tabsStore.resetTabs();
+  }
+});
+
+test('recovery retains all messages until dismissed and prunes stale journal entries', async () => withMemoryStorage(async () => {
+  const previousReports = [...vaultStore.recoveryReports];
+  try {
+    vaultStore.recoveryReports = [];
+    recordPendingOp({ kind: 'linkUpdate', from: 'Old.md', to: 'New.md' });
+    recordPendingOp({ kind: 'import', vault: 'Vault' });
+    await vaultStore.reportInterruptedOperations();
+    assert.equal(vaultStore.recoveryReports.length, 2);
+    assert.ok(vaultStore.recoveryReports.some(report => report.includes('Old.md')));
+    assert.ok(vaultStore.recoveryReports.some(report => report.includes('Vault')));
+    assert.equal(appStorage.getItem('jotter.pendingOps'), null);
+    clipboardStore.setStatus('ordinary status');
+    assert.equal(vaultStore.recoveryReports.length, 2);
+    await vaultStore.reportInterruptedOperations();
+    assert.equal(vaultStore.recoveryReports.length, 2);
+    appStorage.setItem('jotter.pendingOps', JSON.stringify({
+      import: { vault: 'Old', startedMs: Date.now() - 24 * 60 * 60 * 1000 },
+      unknown: { startedMs: Date.now() },
+    }));
+    assert.deepEqual(listPendingOps(), []);
+    assert.equal(appStorage.getItem('jotter.pendingOps'), null);
+  } finally {
+    vaultStore.recoveryReports = previousReports;
+  }
+}));
+
+test('failed durable recovery consumption restores the records instead of reporting them', async () => withMemoryStorage(async () => {
+  const previousReports = [...vaultStore.recoveryReports];
+  recordPendingOp({ kind: 'linkUndo', count: 2 });
+  const raw = appStorage.getItem('jotter.pendingOps');
+  const flush = mock.method(appStorage, 'flush', async () => { throw new Error('settings unavailable'); });
+  try {
+    await assert.rejects(vaultStore.reportInterruptedOperations(), /settings unavailable/);
+    assert.equal(appStorage.getItem('jotter.pendingOps'), raw);
+    assert.deepEqual(vaultStore.recoveryReports, previousReports);
+  } finally {
+    flush.mock.restore();
+  }
+}));
+
+test('audit: undo survives a background tab that already autosaved the forward update', async () => withMemoryStorage(async () => {
+  const previousApply = linkControl.apply;
+  const previousSave = control.save;
+  let disk = '[[New]]';
+  try {
+    tabsStore.resetTabs(1);
+    tabsStore.openTabs = [{ relPath: 'Ref.md', title: 'Ref', content: disk, savedContent: disk, dirty: false, locallyEdited: true, externalChangePending: false }];
+    const reverse = [{ from: 2, to: 5, expected: 'New', insert: 'Old' }];
+    (vaultStore as any).lastLinkUpdate = [{ path: 'Ref.md', reverse, content: disk }];
+    linkControl.apply = async (_path, _edits, baseline) => {
+      assert.equal(baseline, disk);
+      disk = '[[Old]]';
+      return { applied: 1, skipped: 0, reverse: [], updated: disk };
+    };
+    control.save = async (path, content) => {
+      disk = content;
+      return { relPath: path, title: path, content };
+    };
+    await vaultStore.undoLinkUpdate();
+    assert.equal(disk, '[[Old]]', 'refresh must not reassert the forward update');
+    assert.equal(tabsStore.openTabs[0].content, disk);
+  } finally {
+    tabsStore.resetTabs();
+    (vaultStore as any).lastLinkUpdate = null;
+    linkControl.apply = previousApply;
+    control.save = previousSave;
+  }
+}));
+
+test('audit: journal records expire at exactly 24 hours', () => {
+  const now = Date.now();
+  const clock = mock.method(Date, 'now', () => now);
+  try {
+    assert.deepEqual(parsePendingOps(JSON.stringify({
+      import: { vault: 'V', startedMs: now - 24 * 60 * 60 * 1000 },
+    })), []);
+  } finally {
+    clock.mock.restore();
+  }
+});
+
+test('audit: undo reports a note skipped because the disk changed', async () => withMemoryStorage(async () => {
+  const previousApply = linkControl.apply;
+  try {
+    tabsStore.resetTabs(1);
+    (vaultStore as any).lastLinkUpdate = [{
+      path: 'Ref.md', reverse: [{ from: 2, to: 5, expected: 'New', insert: 'Old' }], content: '[[New]]',
+    }];
+    linkControl.apply = async () => ({ applied: 0, skipped: 1, reverse: [], updated: null });
+    await vaultStore.undoLinkUpdate();
+    assert.ok((clipboardStore.statuses.at(-1) ?? '').includes(m.link_update_skipped({ count: 1 })));
+  } finally {
+    (vaultStore as any).lastLinkUpdate = null;
+    linkControl.apply = previousApply;
+    tabsStore.resetTabs();
+  }
+}));
+
+test('background-tab undo checks the disk baseline and reports a concurrent CLI write', async () => withMemoryStorage(async () => {
+  const previousApply = linkControl.apply;
+  let disk = '[[New]]\nCLI edit';
+  try {
+    tabsStore.resetTabs(1);
+    tabsStore.openTabs = [{ relPath: 'Ref.md', title: 'Ref', content: '[[New]]', savedContent: '[[New]]', dirty: false, locallyEdited: true, externalChangePending: false }];
+    vaultStore.lastLinkUpdate = [{
+      path: 'Ref.md', reverse: [{ from: 2, to: 5, expected: 'New', insert: 'Old' }], content: '[[New]]',
+    }];
+    linkControl.apply = async (_path, _edits, baseline) => {
+      assert.equal(baseline, '[[New]]');
+      assert.notEqual(disk, baseline);
+      return { applied: 0, skipped: 1, reverse: [], updated: null };
+    };
+    await vaultStore.undoLinkUpdate();
+    assert.equal(disk, '[[New]]\nCLI edit');
+    assert.equal(tabsStore.openTabs[0].content, '[[New]]');
+    assert.ok((clipboardStore.statuses.at(-1) ?? '').includes(m.link_update_skipped({ count: 1 })));
+  } finally {
+    linkControl.apply = previousApply;
+    vaultStore.lastLinkUpdate = null;
+    tabsStore.resetTabs();
+  }
+}));
+
+test('a background link update adopts its disk write without losing capture during IPC', async () => {
+  const previousApply = linkControl.apply;
+  const previousSave = control.save;
+  let release!: () => void;
+  let started!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const writing = new Promise<void>(resolve => { started = resolve; });
+  let disk = '[[Old]]';
+  try {
+    tabsStore.resetTabs(1);
+    tabsStore.openTabs = [{ relPath: 'Ref.md', title: 'Ref', content: disk, savedContent: disk, dirty: false, locallyEdited: true, externalChangePending: false }];
+    linkControl.apply = async (_path, edits, baseline) => {
+      assert.equal(baseline, disk);
+      started();
+      await gate;
+      disk = '[[New]]';
+      return { applied: 1, skipped: 0, reverse: reverseEdits(edits), updated: disk };
+    };
+    control.save = async (path, content) => {
+      disk = content;
+      return { relPath: path, title: path, content };
+    };
+    const updating = (vaultStore as any).updateLinks({
+      linkCount: 1, notes: [{ path: 'Ref.md', content: disk, edits: [{ from: 2, to: 5, expected: 'Old', insert: 'New' }] }],
+    });
+    await writing;
+    await vaultStore.captureEntry('Ref.md', 'captured during IPC');
+    release();
+    await updating;
+    assert.equal(disk, '[[New]]\n\ncaptured during IPC\n');
+    assert.equal(tabsStore.openTabs[0].content, disk);
+    assert.equal(tabsStore.openTabs[0].dirty, false);
+    assert.equal(vaultStore.lastLinkUpdate?.[0].content, disk);
+  } finally {
+    release();
+    linkControl.apply = previousApply;
+    control.save = previousSave;
+    vaultStore.lastLinkUpdate = null;
+    tabsStore.resetTabs();
+  }
+});
+
+test('audit: immediate disk-only undo uses the post-apply baseline', async () => withMemoryStorage(async () => {
+  const previousApply = linkControl.apply;
+  let disk = '[[Old]]';
+  const baselines: Array<string | null | undefined> = [];
+  try {
+    tabsStore.resetTabs(1);
+    linkControl.apply = async (_path, edits, baseline) => {
+      baselines.push(baseline);
+      assert.equal(disk, baseline);
+      disk = disk.slice(0, edits[0].from) + edits[0].insert + disk.slice(edits[0].to);
+      return { applied: 1, skipped: 0, reverse: reverseEdits(edits), updated: disk };
+    };
+    await (vaultStore as any).updateLinks({
+      linkCount: 1, notes: [{ path: 'Ref.md', content: disk, edits: [{ from: 2, to: 5, expected: 'Old', insert: 'New' }] }],
+    });
+    await vaultStore.undoLinkUpdate();
+    assert.equal(disk, '[[Old]]');
+    assert.deepEqual(baselines, ['[[Old]]', '[[New]]']);
+  } finally {
+    linkControl.apply = previousApply;
+    (vaultStore as any).lastLinkUpdate = null;
+    tabsStore.resetTabs();
+  }
+}));
+
+test('audit: failure after rename but before link updates retains its recovery record', async () => withMemoryStorage(async () => {
+  const previousPlan = linkControl.plan;
+  const previousRename = control.rename;
+  const store = vaultStore as any;
+  const previousUpdate = store.updateLinks;
+  const previousSnapshot = vaultStore.vaultSnapshot;
+  try {
+    tabsStore.resetTabs(1);
+    const snapshot = { rootPath: 'V', name: 'V', tree: [], noteCount: 0 };
+    vaultStore.vaultSnapshot = snapshot;
+    linkControl.plan = async () => ({
+      linkCount: 1, notes: [{ path: 'Ref.md', content: '[[Old]]', edits: [{ from: 2, to: 5, expected: 'Old', insert: 'New' }] }],
+    });
+    control.rename = async () => ({ oldRelPath: 'Old.md', newRelPath: 'New.md', snapshot });
+    store.updateLinks = async () => { throw new Error('failed after rename'); };
+    const renaming = vaultStore.renameEntryInVault('Old.md', 'New.md');
+    // Both the initial flush and the planner resolve before the prompt appears.
+    for (let i = 0; i < 10 && !vaultStore.linkUpdatePrompt; i++) await Promise.resolve();
+    assert.ok(vaultStore.linkUpdatePrompt);
+    vaultStore.answerLinkUpdate('update');
+    assert.equal(await renaming, false);
+    assert.equal(listPendingOps().some(op => op.kind === 'linkUpdate'), true);
+  } finally {
+    linkControl.plan = previousPlan;
+    control.rename = previousRename;
+    store.updateLinks = previousUpdate;
+    vaultStore.vaultSnapshot = previousSnapshot;
+    removePendingOp('linkUpdate');
+    tabsStore.resetTabs();
+  }
+}));
 
 // Markdown table editing ----------------------------------------------------------------
 

@@ -16,7 +16,7 @@ await build({
     build.onResolve({filter:/\/ipc$|^\.\.\/ipc$/}, () => ({path:resolve('tests/ipc.mock.ts')}));
     build.onResolve({filter:/clipboard\.svelte$/}, () => ({path:'clipboard',namespace:'test'}));
     build.onResolve({filter:/^@tauri-apps\/api\/window$/}, () => ({path:resolve('tests/window.mock.ts')}));
-    build.onLoad({filter:/.*/,namespace:'test'}, () => ({contents:'export const clipboardStore = {setStatus() {}};'}));
+    build.onLoad({filter:/.*/,namespace:'test'}, () => ({contents:'export const clipboardStore = { statuses: [], setStatus(msg) { this.statuses.push(msg); } };'}));
     build.onLoad({filter:/\.svelte\.ts$/}, async ({path}) => {
       const source = await transform(await readFile(path,'utf8'), {loader:'ts'});
       return {contents:compileModule(source.code,{filename:path,generate:'client'}).js.code,loader:'js'};

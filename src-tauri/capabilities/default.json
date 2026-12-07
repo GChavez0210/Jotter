@@ -56,6 +56,7 @@
     "allow-get-vault-health",
     "allow-plan-link-updates",
     "allow-apply-link-edits",
+    "allow-take-pending-agent-rename",
     "allow-pick-task-calendar-path",
     "allow-load-app-settings",
     "allow-save-app-settings",

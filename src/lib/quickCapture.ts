@@ -2,8 +2,8 @@ import type { TextEdit } from './types';
 
 /**
  * Quick capture hands each entry to the main window, which owns the open notes. When the inbox
- * note is on screen the entry goes into the editor, so unsaved typing there is kept; otherwise
- * the main window saves its tabs first and then appends on disk.
+ * note is on screen the entry goes into the editor, so unsaved typing there is kept. Background
+ * tabs use autosave; disk appends serialize with tab reads and recheck that the note is closed.
  */
 
 export const CAPTURE_REQUEST_EVENT = 'quick-capture-request';

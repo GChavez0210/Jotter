@@ -10,7 +10,8 @@
     drawSelection,
     highlightActiveLine,
   } from '@codemirror/view';
-  import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
+  import { defaultKeymap, history, historyKeymap, isolateHistory } from '@codemirror/commands';
+  import { sameNotePath } from './notePaths';
   import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
   import { syntaxHighlighting, HighlightStyle } from '@codemirror/language';
   import { tags } from '@lezer/highlight';
@@ -1096,11 +1097,14 @@
   }
 
   /** Applies planned link edits as one undo step. Applies nothing when the text has moved on. */
-  export function applyTextEdits(edits: TextEdit[]): boolean {
-    if (!view || !editsMatch(view.state.doc, edits)) return false;
+  export function applyTextEdits(edits: TextEdit[], expectedDocId?: string): boolean {
+    if (!view || tabsStore.vaultTransition
+      || (expectedDocId !== undefined && (!sameNotePath(expectedDocId, docId) || !sameNotePath(expectedDocId, currentLoadedDocId)))
+      || !editsMatch(view.state.doc, edits)) return false;
     view.dispatch({
       changes: edits.map((e) => ({ from: e.from, to: e.to, insert: e.insert })),
       userEvent: 'input.linkupdate',
+      annotations: isolateHistory.of('full'),
     });
     return true;
   }

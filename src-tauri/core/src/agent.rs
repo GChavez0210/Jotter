@@ -20,6 +20,7 @@ use serde_json::{json, Map, Value};
 
 use crate::ai_access::{self, AccessRules};
 use crate::index::{self, system_time_to_ms};
+use crate::recovery;
 use crate::search::VaultSearchIndex;
 use crate::vault;
 use crate::versions;
@@ -289,16 +290,15 @@ impl AgentVault {
         } else {
             Default::default()
         };
-        let renamed = vault::rename_vault_entry(&self.root, from, to)?;
-        versions::rename(&self.versions_dir, &renamed.old_rel_path, &renamed.new_rel_path)?;
-        let moved = AccessRules::update(&self.app_data_dir, &self.history_root, |rules| {
-            rules.rename(&renamed.old_rel_path, &renamed.new_rel_path)
-        });
-        // The files have moved, so a selection that cannot be saved does not fail the rename.
-        let rules = moved.unwrap_or_else(|error| {
-            eprintln!("Cannot move the AI note selection: {error}");
-            AccessRules::default()
-        });
+        // Rewriting links touches many notes, so a record lets the desktop report what an
+        // interrupted process left behind. It goes down before the first write it covers.
+        let pending = update_links && !plan.notes.is_empty();
+        if pending {
+            recovery::record_rename(&self.app_data_dir, &self.root, from, to)?;
+        }
+        let (renamed, rules) = vault::rename_with_history(
+            &self.root, &self.versions_dir, &self.app_data_dir, &self.history_root, from, to,
+        )?;
         let mut links_updated = 0;
         let mut notes_updated = 0;
         let mut links_skipped = 0;
@@ -314,9 +314,11 @@ impl AgentVault {
             if let Ok(previous) = std::fs::read_to_string(&abs) {
                 self.keep_previous(&clean, &previous);
             }
-            let applied = crate::link_update::apply_edits_to_note(&self.root, &clean, &note.edits)?.applied;
-            if applied > 0 {
-                links_updated += applied;
+            let applied =
+                crate::link_update::apply_edits_to_note(&self.root, &clean, &note.edits, Some(&note.content))?;
+            links_skipped += applied.skipped;
+            if applied.applied > 0 {
+                links_updated += applied.applied;
                 notes_updated += 1;
             }
         }
@@ -327,6 +329,12 @@ impl AgentVault {
             "notesUpdated": notes_updated,
             "linksSkipped": links_skipped,
         }))
+        .map(|value| {
+            if pending {
+                recovery::clear_rename(&self.app_data_dir, &self.root);
+            }
+            value
+        })
     }
 
     /// Sends a note or folder to the Recycle Bin.
@@ -1010,6 +1018,17 @@ mod tests {
         assert!(agent.append("Inbox", "idea", false).unwrap_err().contains("does not exist"));
         agent.append("Inbox", "idea", true).unwrap();
         assert_eq!(std::fs::read_to_string(vault.path().join("Inbox.md")).unwrap(), "idea\n");
+    }
+
+    #[test]
+    fn a_failed_recovery_record_prevents_the_rename() {
+        let (vault, data) = vault_with_notes();
+        let agent = open(&vault, &data, false);
+        std::fs::write(data.path().join("vaults"), "not a directory").unwrap();
+        assert!(agent.rename("Plan", "Renamed", true).is_err());
+        assert!(vault.path().join("Plan.md").exists());
+        assert!(!vault.path().join("Renamed.md").exists());
+        assert!(std::fs::read_to_string(vault.path().join("Home.md")).unwrap().contains("[[Plan]]"));
     }
 
     #[test]

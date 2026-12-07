@@ -103,6 +103,84 @@ async function configureAsk(page) {
   });
 }
 
+test('audit: capture preserves typing in the active editor and reaches the second pane', async () => {
+  const bundle = await bundleHarness('AppHarness');
+  const browser = await launchBrowser();
+  try {
+    const page = await openHarness(browser, bundle);
+    await page.evaluate(() => {
+      const { settingsStore } = window.__review;
+      settingsStore.splitVisible = true;
+      settingsStore.splitMode = 'note';
+      settingsStore.splitNotePath = 'Journal.md';
+    });
+    const panes = page.locator('.cm-content');
+    await expect(panes).toHaveCount(2);
+    await panes.first().click();
+    await page.keyboard.press('Control+End');
+    await page.keyboard.type('unsaved typing');
+    await page.evaluate(() => window.__review.vaultStore.captureEntry('Work/Audit.md', 'primary capture'));
+    await expect(panes.first()).toContainText('unsaved typing');
+    await expect(panes.first()).toContainText('primary capture');
+    await page.evaluate(() => window.__review.vaultStore.captureEntry('Journal.md', 'secondary capture'));
+    await expect(panes.nth(1)).toContainText('secondary capture');
+    assert.equal(await page.evaluate(() => window.__review.tabsStore.activeTabPath), 'Work/Audit.md');
+    await page.evaluate(() => window.__review.tabsStore.flushAllAutosaves());
+  } finally {
+    await browser.close();
+  }
+});
+
+test('audit: capture into a mounted CRLF note must update the editor, not only its tab', async () => {
+  const bundle = await bundleHarness('AppHarness');
+  const browser = await launchBrowser();
+  try {
+    const page = await openHarness(browser, bundle);
+    await page.locator('.cm-editor').first().waitFor();
+    await page.evaluate(() => {
+      const { tabsStore } = window.__review;
+      const text = '# CRLF\r\n\r\nbody\r\n';
+      tabsStore.openTabs = [...tabsStore.openTabs, {
+        relPath: 'CRLF.md', title: 'CRLF', content: text, savedContent: text,
+        dirty: false, externalChangePending: false,
+      }];
+      tabsStore.activeTabPath = 'CRLF.md';
+    });
+    await expect(page.locator('.cm-content').first()).toContainText('body');
+    await page.evaluate(() => window.__review.vaultStore.captureEntry('CRLF.md', 'captured entry'));
+    await expect(page.locator('.cm-content').first()).toContainText('captured entry');
+    await page.locator('.cm-content').first().click();
+    await page.keyboard.press('Control+End');
+    await page.keyboard.type('later typing');
+    await expect(page.locator('.cm-content').first()).toContainText('captured entry');
+    await page.keyboard.press('Control+z');
+    await expect(page.locator('.cm-content').first()).not.toContainText('later typing');
+    await expect(page.locator('.cm-content').first()).toContainText('captured entry');
+    await page.keyboard.press('Control+z');
+    await expect(page.locator('.cm-content').first()).not.toContainText('captured entry');
+  } finally {
+    await browser.close();
+  }
+});
+
+test('file-association startup reports every interrupted operation until dismissed', async () => {
+  const bundle = await bundleHarness('StartupRecoveryHarness');
+  const browser = await launchBrowser();
+  try {
+    const page = await openHarness(browser, bundle);
+    const banner = page.locator('.external-reload-banner[role="status"]');
+    await expect(page.locator('.cm-content').first()).toContainText('Stray');
+    await expect(banner.locator('li')).toHaveCount(2);
+    await expect(banner).toContainText('3');
+    await expect(banner).toContainText('Interrupted vault');
+    assert.equal(await page.evaluate(() => localStorage.getItem('jotter.pendingOps')), null);
+    await banner.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(banner).toHaveCount(0);
+  } finally {
+    await browser.close();
+  }
+});
+
 test('Ask cleans deleted-only indexes, prevents duplicate submits, and discards closed-panel replies', async () => {
   const bundle = await bundleHarness('AppHarness');
   const browser = await launchBrowser();
@@ -1092,7 +1170,7 @@ test('stray Markdown opens without a vault, saves to its original file, and impo
       tabsStore.handleEditorDocChange('/outside/Stray.md', '# Edited stray\n');
       await tabsStore.flushAllAutosaves();
     });
-    assert.deepEqual(await page.evaluate(() => window.__review.standaloneControl.saves), [{path:'/outside/Stray.md', content:'# Edited stray\n'}]);
+    assert.deepEqual(await page.evaluate(() => window.__review.standaloneControl.saves), [{path:'/outside/Stray.md', content:'# Edited stray\n', expected:'# Stray\n'}]);
     await page.evaluate(() => {
       window.__review.vaultStore.recentVaults = [{path:'/destination',name:'Destination',lastOpenedMs:0}];
     });

@@ -31,12 +31,12 @@ export const closeVault = async () => {control.closeCalls++;};
 export const standaloneControl = {
   picked: [] as import('../src/lib/ipc').OpenedMarkdown[],
   pending: [] as import('../src/lib/ipc').OpenedMarkdown[],
-  saves: [] as {path: string; content: string}[],
+  saves: [] as { path: string; content: string; expected: string | null }[],
 };
 export const pickMarkdownFiles = async () => standaloneControl.picked;
 export const takeOpenedMarkdownFiles = async () => standaloneControl.pending.splice(0);
 export const listenMarkdownOpenRequested = async (_handler: () => void) => () => {};
-export const saveStandaloneMarkdown = async (path: string, content: string) => { standaloneControl.saves.push({path, content}); };
+export const saveStandaloneMarkdown = async (path: string, content: string, expected: string | null) => { standaloneControl.saves.push({ path, content, expected }); };
 export const importControl = {
   calls: [] as { name: string; content: string; generation: number }[],
   run: async (name: string, content: string, generation: number) => {
@@ -48,7 +48,7 @@ export const importMarkdownNote = (name: string, content: string, generation: nu
   importControl.calls.push({ name, content, generation });
   return importControl.run(name, content, generation);
 };
-export const createFolder = async () => {};
+export const createFolder = async (_relPath?: string, _vaultGeneration?: number) => {};
 export const createNewVault = openVault;
 export const createControl = {
   calls: [] as string[],
@@ -67,8 +67,9 @@ export const captureControl = {
   snapshot: async (): Promise<import('../src/lib/types').VaultSnapshot | null> => null,
   selected: [] as string[],
   compact: [] as boolean[],
+  append: async (path: string, _text: string, _compact: boolean): Promise<string> => path,
 };
-export const createNote = (path: string, content?: string) => {
+export const createNote = (path: string, content?: string, _vaultGeneration?: number) => {
   createControl.calls.push(path);
   return captureControl.create(path, content);
 };
@@ -81,11 +82,20 @@ export const removeRecentVaultEntry = async () => [];
 export const renameEntry = (oldPath: string, newPath: string) => control.rename(oldPath, newPath);
 export const linkControl = {
   plan: async (_oldPath: string, _newPath: string): Promise<import('../src/lib/types').LinkUpdatePlan> => ({ notes: [], linkCount: 0 }),
-  apply: async (_path: string, _edits: import('../src/lib/types').TextEdit[]): Promise<import('../src/lib/types').AppliedEdits> => ({ applied: 0, skipped: 0, reverse: [] }),
+  apply: async (_path: string, _edits: import('../src/lib/types').TextEdit[], _plannedContent?: string | null): Promise<import('../src/lib/types').AppliedEdits> => ({ applied: 0, skipped: 0, reverse: [], updated: null }),
 };
 export const planLinkUpdates = (oldPath: string, newPath: string) => linkControl.plan(oldPath, newPath);
-export const applyLinkEdits = (path: string, edits: import('../src/lib/types').TextEdit[]) => linkControl.apply(path, edits);
-export const quickCaptureAppend = async (relPath: string, _text: string, compact = false) => { captureControl.compact.push(compact); return relPath; };
+export const applyLinkEdits = (path: string, edits: import('../src/lib/types').TextEdit[], plannedContent?: string | null) => linkControl.apply(path, edits, plannedContent);
+export const agentRenameControl = { pending: null as { from: string; to: string } | null };
+export const takePendingAgentRename = async () => {
+  const pending = agentRenameControl.pending;
+  agentRenameControl.pending = null;
+  return pending;
+};
+export const quickCaptureAppend = async (relPath: string, text: string, compact = false) => {
+  captureControl.compact.push(compact);
+  return captureControl.append(relPath, text, compact);
+};
 export const selectCaptureProfile = async (id: string) => { captureControl.selected.push(id); };
 export const listenCaptureProfileSelections = async (_handler: (id: string) => void) => () => {};
 export const listenQuickCaptureOpen = async (_handler: () => void) => () => {};

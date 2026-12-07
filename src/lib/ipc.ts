@@ -102,11 +102,13 @@ export async function readNote(relPath: string): Promise<NoteDocument> {
 
 export async function createNote(
   relPath: string,
-  initialContent?: string
+  initialContent?: string,
+  vaultGeneration?: number
 ): Promise<[VaultSnapshot, NoteDocument]> {
   return invoke<[VaultSnapshot, NoteDocument]>('create_note', {
     relPath,
     initialContent: initialContent ?? null,
+    vaultGeneration,
   });
 }
 
@@ -120,7 +122,8 @@ export interface OpenedMarkdown {
 
 export const pickMarkdownFiles = (title: string): Promise<OpenedMarkdown[]> => invoke('pick_markdown_files', { title });
 export const takeOpenedMarkdownFiles = (): Promise<OpenedMarkdown[]> => invoke('take_opened_markdown_files');
-export const saveStandaloneMarkdown = (path: string, content: string): Promise<void> => invoke('save_standalone_markdown', { path, content });
+export const saveStandaloneMarkdown = (path: string, content: string, expectedContent: string | null): Promise<void> =>
+  invoke('save_standalone_markdown', { path, content, expected: { content: expectedContent } });
 export const listenMarkdownOpenRequested = (handler: () => void): Promise<UnlistenFn> => listen('markdown-open-requested', handler);
 
 export async function importMarkdownNote(fileName: string, content: string, vaultGeneration: number): Promise<[VaultSnapshot, NoteDocument]> {
@@ -138,8 +141,8 @@ export async function saveNote(
   });
 }
 
-export async function createFolder(relPath: string): Promise<VaultSnapshot> {
-  return invoke<VaultSnapshot>('create_folder', { relPath });
+export async function createFolder(relPath: string, vaultGeneration?: number): Promise<VaultSnapshot> {
+  return invoke<VaultSnapshot>('create_folder', { relPath, vaultGeneration });
 }
 
 export async function renameEntry(
@@ -174,9 +177,13 @@ export async function planLinkUpdates(
   return invoke<LinkUpdatePlan>('plan_link_updates', { oldRelPath, newRelPath });
 }
 
-export async function applyLinkEdits(relPath: string, edits: TextEdit[]): Promise<AppliedEdits> {
-  return invoke<AppliedEdits>('apply_link_edits', { relPath, edits });
+export async function applyLinkEdits(relPath: string, edits: TextEdit[], plannedContent: string | null): Promise<AppliedEdits> {
+  return invoke<AppliedEdits>('apply_link_edits', { relPath, edits, plannedContent });
 }
+
+/** A rename-with-links the CLI left unfinished, reported once and cleared. */
+export const takePendingAgentRename = (): Promise<{ from: string; to: string } | null> =>
+  invoke('take_pending_agent_rename');
 
 /** Scans the vault. Notes in `templatesFolder` count only for attachment use. */
 export async function getVaultHealth(templatesFolder: string): Promise<VaultHealthReport> {
