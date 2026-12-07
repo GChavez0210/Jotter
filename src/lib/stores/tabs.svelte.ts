@@ -1,5 +1,5 @@
 import { shortcutLabel } from '../platform';
-import { readNote, saveNote } from '../ipc';
+import { readNote, saveNote, saveStandaloneMarkdown } from '../ipc';
 import { clipboardStore } from './clipboard.svelte';
 import { settingsStore } from './settings.svelte';
 import { m } from '../i18n.svelte';
@@ -15,6 +15,8 @@ export interface OpenTab {
   diskCopyMissing?: boolean;
   dirty: boolean;
   externalChangePending: boolean;
+  standalonePath?: string;
+  locallyEdited?: boolean;
 }
 
 export const SAMPLE_NOTE = shortcutLabel(`# Jotter — Live Preview & Clipboard Verification
@@ -227,6 +229,15 @@ class TabsStore {
     } else this.activeTabPath = relPath;
   }
 
+  addStandaloneFile(path: string, name: string, content: string) {
+    const existing = this.openTabs.find(t => t.standalonePath === path);
+    if (!existing) {
+      this.addOrActivateCreatedDoc(path, name.replace(/\.md$/i, ''), content);
+      this.openTabs = this.openTabs.map(t => t.relPath === path ? {...t, standalonePath: path} : t);
+    }
+    this.activeTabPath = path;
+  }
+
   async closeTab(relPath: string, e?: MouseEvent) {
     e?.stopPropagation();
     if (!(await this.flushAutosaveFor(relPath))) return;
@@ -265,6 +276,7 @@ class TabsStore {
             ...t,
             content: newContent,
             dirty: newContent !== t.savedContent,
+            locallyEdited: true,
           }
         : t
     );
@@ -307,19 +319,16 @@ class TabsStore {
     while (true) {
       const tab = this.openTabs.find((t) => sameNotePath(t.relPath, relPath));
       if (!tab || !tab.dirty) return true;
-      // The user must choose which copy to keep before any save or close can replace it.
-      if (tab.externalChangePending) return false;
 
       const contentToSave = tab.content;
       try {
         const expected = tab.diskCopyMissing ? null : tab.savedContent;
-        const savedDoc = await saveNote(relPath, contentToSave, vaultGeneration, expected);
+        const savedDoc = tab.standalonePath
+          ? await saveStandaloneMarkdown(tab.standalonePath, contentToSave).then(() => ({ relPath, title: tab.title, content: contentToSave }))
+          : await saveNote(relPath, contentToSave, vaultGeneration, expected);
         if (generation !== this.generation) return false;
         if (!savedDoc) {
-          this.openTabs = this.openTabs.map((t) =>
-            sameNotePath(t.relPath, relPath) ? { ...t, externalChangePending: true } : t
-          );
-          clipboardStore.setStatus(m.status_external_edit({ path: relPath }));
+          clipboardStore.setStatus(m.status_autosave_failed({ error: m.status_external_edit({path: relPath}) }));
           return false;
         }
         this.openTabs = this.openTabs.map((t) =>
@@ -328,6 +337,8 @@ class TabsStore {
                 ...t,
                 savedContent: contentToSave,
                 diskCopyMissing: false,
+                externalChangePending: false,
+                locallyEdited: true,
                 dirty: t.content !== contentToSave,
                 title: savedDoc.title,
               }
@@ -446,12 +457,21 @@ class TabsStore {
 
   async reloadTabFromDisk(
     relPath: string,
-    onReplaceEditor?: (relPath: string, newContent: string) => void
+    onReplaceEditor?: (relPath: string, newContent: string) => void,
+    preserveLocal = false,
   ) {
     const generation = this.generation;
     try {
       const doc = await readNote(relPath);
       if (generation !== this.generation) return;
+      const current = this.openTabs.find(t => sameNotePath(t.relPath, relPath));
+      if (preserveLocal && (current?.dirty || current?.locallyEdited)) {
+        if (current.content !== doc.content) {
+          this.openTabs = this.openTabs.map(t => sameNotePath(t.relPath, relPath) ? {...t, dirty: true} : t);
+          await this.flushAutosaveFor(relPath);
+        }
+        return;
+      }
       this.openTabs = this.openTabs.map((t) =>
         sameNotePath(t.relPath, relPath)
           ? {
@@ -476,6 +496,12 @@ class TabsStore {
         clipboardStore.setStatus(m.status_open_failed({ error: message }));
         return;
       }
+      const current = this.openTabs.find(t => sameNotePath(t.relPath, relPath));
+      if (preserveLocal && (current?.dirty || current?.locallyEdited)) {
+        this.openTabs = this.openTabs.map(t => sameNotePath(t.relPath, relPath) ? {...t, dirty: true} : t);
+        await this.flushAutosaveFor(relPath);
+        return;
+      }
       this.openTabs = this.openTabs.filter((t) => !sameNotePath(t.relPath, relPath));
       if (sameNotePath(this.activeTabPath, relPath)) {
         this.activeTabPath =
@@ -498,16 +524,17 @@ class TabsStore {
       );
       if (!tab) continue;
 
-      if (!tab.dirty) {
-        await this.reloadTabFromDisk(tab.relPath, onReplaceEditor);
+      if (!tab.dirty && !tab.locallyEdited) {
+        await this.reloadTabFromDisk(tab.relPath, onReplaceEditor, true);
       } else {
-        const timer = this.autosaveTimers.get(tab.relPath);
-        if (timer) clearTimeout(timer);
-        this.autosaveTimers.delete(tab.relPath);
-        this.openTabs = this.openTabs.map((t) =>
-          t.relPath === tab.relPath ? { ...t, externalChangePending: true } : t
-        );
-        clipboardStore.setStatus(m.status_external_edit({ path: tab.relPath }));
+        // Wait for an earlier save before reasserting local text over a sync replay.
+        await this.saves.get(tab.relPath);
+        if (generation !== this.generation) return;
+        const current = this.openTabs.find(t => sameNotePath(t.relPath, tab.relPath));
+        if (!current) continue;
+        this.openTabs = this.openTabs.map(t => sameNotePath(t.relPath, tab.relPath)
+          ? {...t, dirty: true, externalChangePending: false} : t);
+        await this.flushAutosaveFor(tab.relPath);
       }
     }
   }

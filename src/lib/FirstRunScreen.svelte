@@ -15,6 +15,7 @@
     onCreateVault: (parentPath: string, vaultName: string) => void;
     onRemoveRecentVault: (path: string) => void;
     onOpenScratchpad: () => void;
+    onOpenMarkdown: () => void;
   }
 
   let {
@@ -24,6 +25,7 @@
     onCreateVault,
     onRemoveRecentVault,
     onOpenScratchpad,
+    onOpenMarkdown,
   }: Props = $props();
 
   let mode = $state<'welcome' | 'create' | 'open_manual'>('welcome');
@@ -209,6 +211,14 @@
           </div>
         </form>
       {/if}
+    </div>
+
+    <div class="action-row">
+      <div class="action-info">
+        <div class="action-title">{m.open_markdown()}</div>
+        <div class="action-desc">{m.open_markdown_description()}</div>
+      </div>
+      <div class="action-buttons"><Button icon="file-text" onclick={onOpenMarkdown}>{m.open_markdown()}</Button></div>
     </div>
 
     {#if recentVaults.length > 0}

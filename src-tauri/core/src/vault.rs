@@ -364,6 +364,42 @@ pub fn create_vault_note(
     Ok((snapshot, doc))
 }
 
+/// Imports a Markdown file at the vault root without replacing an existing entry.
+pub fn import_markdown_note(
+    vault_root: &Path,
+    file_name: &str,
+    content: &str,
+) -> Result<(VaultSnapshot, NoteDocument), String> {
+    validate_entry_name(file_name)?;
+    if file_name.contains(['/', '\\']) || !file_name.to_ascii_lowercase().ends_with(".md") {
+        return Err("Choose a Markdown (.md) file.".into());
+    }
+    let stem = &file_name[..file_name.len() - 3];
+    for suffix in 0..10_000 {
+        let name = if suffix == 0 { file_name.to_string() } else { format!("{stem} ({suffix}).md") };
+        let (path, clean) = resolve_safe_vault_path(vault_root, &name)?;
+        if path.exists() {
+            continue;
+        }
+        // create_new also protects against another application creating the same name.
+        use std::io::Write;
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(content.as_bytes()).and_then(|_| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("Cannot import '{name}': {error}"));
+                }
+                let doc = read_vault_note(vault_root, &clean)?;
+                return Ok((scan_vault_snapshot(vault_root)?, doc));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Cannot import '{name}': {error}")),
+        }
+    }
+    Err("Too many files with the same name.".into())
+}
+
 /// Saves user edits to an existing or new `.md` note atomically.
 /// Returns `(NoteDocument, bool)` where the boolean indicates whether disk bytes actually changed.
 /// If the file on disk already has identical bytes, the file is NOT touched.
@@ -387,6 +423,32 @@ pub fn save_vault_note(
     atomic_write_str(&abs_path, content)?;
     let doc = read_vault_note(vault_root, &clean_rel)?;
     Ok((doc, true))
+}
+
+/// Saves the desktop editor's text, preserving a conflicting disk copy in history first.
+pub fn save_local_vault_note(
+    vault_root: &Path, rel_path: &str, content: &str, baseline: Option<&str>, history: Option<&Path>,
+) -> Result<(NoteDocument, bool), String> {
+    let (path, clean) = resolve_safe_vault_path(vault_root, &ensure_md_extension(rel_path))?;
+    let previous = match fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("Cannot read the previous note before saving: {error}")),
+    };
+    if previous.as_deref() != Some(content) {
+        if let Some(dir) = history {
+            let now = system_time_to_ms(SystemTime::now());
+            if let Some(baseline) = baseline {
+                let _ = crate::versions::snapshot(dir, &clean, baseline, now, crate::versions::SNAPSHOT_INTERVAL_MS);
+            }
+            if let Some(previous) = previous.as_deref() {
+                if Some(previous) != baseline {
+                    let _ = crate::versions::snapshot(dir, &clean, previous, now, 0);
+                }
+            }
+        }
+    }
+    save_vault_note(vault_root, &clean, content)
 }
 
 /// Saves an editor revision only if the bytes on disk match the editor's baseline.
@@ -610,6 +672,50 @@ mod tests {
             )
         )))]
         let _ = (root, name);
+    }
+
+    #[test]
+    fn local_save_wins_and_preserves_conflicting_disk_text_in_history() {
+        let vault = tempfile::tempdir().unwrap();
+        let history = tempfile::tempdir().unwrap();
+        fs::write(vault.path().join("Note.md"), "cloud replay").unwrap();
+        let (doc, changed) = save_local_vault_note(vault.path(), "Note.md", "local edit", Some("previous local"), Some(history.path())).unwrap();
+        assert!(changed);
+        assert_eq!(doc.content, "local edit");
+        let versions: Vec<_> = crate::versions::list(history.path(), "Note.md").iter()
+            .map(|v| crate::versions::read(history.path(), "Note.md", &v.id).unwrap()).collect();
+        assert!(versions.contains(&"cloud replay".to_string()));
+        assert!(versions.contains(&"previous local".to_string()));
+        fs::write(vault.path().join("Note.md"), "older cloud replay").unwrap();
+        save_local_vault_note(vault.path(), "Note.md", "local edit", Some("local edit"), Some(history.path())).unwrap();
+        assert_eq!(fs::read_to_string(vault.path().join("Note.md")).unwrap(), "local edit");
+        fs::remove_file(vault.path().join("Note.md")).unwrap();
+        save_local_vault_note(vault.path(), "Note.md", "keep after cloud deletion", Some("local edit"), None).unwrap();
+        assert_eq!(fs::read_to_string(vault.path().join("Note.md")).unwrap(), "keep after cloud deletion");
+    }
+
+    #[test]
+    fn markdown_import_preserves_contents_and_never_overwrites() {
+        let temp = tempfile::tempdir().unwrap();
+        let text = "\u{feff}---\r\ntags: [test]\r\n---\r\n# 日本語\r\n";
+        let (_, first) = import_markdown_note(temp.path(), "日本語.MD", text).unwrap();
+        let (_, second) = import_markdown_note(temp.path(), "日本語.MD", "second").unwrap();
+        assert_eq!(first.rel_path, "日本語.MD");
+        assert_eq!(second.rel_path, "日本語 (1).md");
+        assert_eq!(fs::read_to_string(temp.path().join(&first.rel_path)).unwrap(), text);
+        assert_eq!(fs::read_to_string(temp.path().join(&second.rel_path)).unwrap(), "second");
+        fs::create_dir(temp.path().join("Folder.md")).unwrap();
+        let (_, folder_collision) = import_markdown_note(temp.path(), "Folder.md", "third").unwrap();
+        assert_eq!(folder_collision.rel_path, "Folder (1).md");
+    }
+
+    #[test]
+    fn markdown_import_rejects_paths_and_other_file_types() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["../outside.md", "folder/note.md", "C:\\note.md", "image.png", ".md", ".hidden.md"] {
+            assert!(import_markdown_note(temp.path(), name, "text").is_err(), "{name}");
+        }
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 
     #[test]

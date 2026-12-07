@@ -49,6 +49,8 @@
   import HomePage from './lib/HomePage.svelte';
   import { i18n, m, SLOT, splitSlots } from './lib/i18n.svelte';
   import { noteStamp } from './lib/templates';
+  import ImportVaultDialog from './lib/ImportVaultDialog.svelte';
+  import { takeOpenedMarkdownFiles, listenMarkdownOpenRequested } from './lib/ipc';
   import { sameNotePath } from './lib/notePaths';
 
   let primaryEditor: Editor | undefined = $state();
@@ -74,6 +76,8 @@
   } | null>(null);
   let printArticleHtml = $state('');
   let closing = $state(false);
+  let pendingDrop = $state<{files: File[]; vault: string; root: string; generation: number | undefined} | null>(null);
+  let unlistenMarkdownOpen: UnlistenFn | null = null;
 
   /** The editor the user last worked in. Editor commands and the AI panel act on this one. */
   let activeEditor = $derived(
@@ -243,6 +247,7 @@
 
   /** Starts extracting the selection into a new note, if the selection can be moved safely. */
   function startExtractSelection() {
+    if (!vaultStore.vaultSnapshot) return;
     const editor = activeEditor;
     const sourceRel =
       settingsStore.effectivePane === 'secondary' ? splitTab?.relPath : tabsStore.activeTabPath;
@@ -324,6 +329,10 @@
     // WebView2 reserves Ctrl+J for downloads, even when a transition blocks app commands.
     if (isMod && !e.shiftKey && !e.altKey && keyLower === 'j') e.preventDefault();
     if (tabsStore.vaultTransition) return;
+    if (pendingDrop || vaultStore.importSource) {
+      if (e.key === 'Escape') { pendingDrop = null; vaultStore.importSource = null; }
+      return;
+    }
     if (closing) { e.preventDefault(); return; }
     if (updateStore.dialogOpen) {
       if (e.key === 'Escape' && !updateStore.installing) {
@@ -331,6 +340,12 @@
         activeEditor?.focusEditor();
       }
       if (e.key === 'Escape' || e.key === 'F11' || (isMod && keyLower !== 'c' && keyLower !== 'a')) e.preventDefault();
+      return;
+    }
+
+    if (isMod && e.shiftKey && !e.altKey && keyLower === 'o') {
+      e.preventDefault();
+      void vaultStore.pickAndOpenMarkdown();
       return;
     }
 
@@ -587,6 +602,8 @@
   });
 
   onMount(() => {
+    window.addEventListener('drop', handleFileDrop, true);
+    window.addEventListener('dragover', handleFileDragOver, true);
     askStore.canOpen = () => !closing && !extractRequest && !missingWikiLinkPrompt && !vaultStore.linkUpdatePrompt;
     setOpenNoteEditApplier((path, edits) => editorForPath(path)?.applyTextEdits(edits) ?? false);
     const cleanupSettings = settingsStore.initFromStorageAndSystem();
@@ -636,17 +653,32 @@
         // ignore in browser preview
       });
 
-    void vaultStore.refreshRecentVaults().then(() => {
+    void (async () => {
+      await vaultStore.refreshRecentVaults();
+      let ready = false;
+      let pending = false;
+      const receiveFiles = () => takeOpenedMarkdownFiles().then(docs => vaultStore.openMarkdownDocuments(docs))
+        .catch(error => clipboardStore.setStatus(m.status_open_failed({error: String(error)})));
+      let openedFiles = false;
       try {
-        const lastVault = appStorage.getItem('jotter.lastVaultPath');
-        // Say what an interrupted extraction left behind once the vault is back.
-        void (lastVault ? vaultStore.openVaultByPath(lastVault) : Promise.resolve()).finally(() =>
-          vaultStore.reportInterruptedExtraction()
-        );
+        unlistenMarkdownOpen = await listenMarkdownOpenRequested(() => {
+          if (!ready) { pending = true; return; }
+          void receiveFiles();
+        });
+        const docs = await takeOpenedMarkdownFiles();
+        openedFiles = docs.length > 0;
+        if (openedFiles) await vaultStore.openMarkdownDocuments(docs);
       } catch {
-        // ignore
+        // A browser preview has no native file-open requests.
       }
-    });
+      if (!openedFiles) {
+        const lastVault = appStorage.getItem('jotter.lastVaultPath');
+        if (lastVault) await vaultStore.openVaultByPath(lastVault);
+        vaultStore.reportInterruptedExtraction();
+      }
+      ready = true;
+      if (pending) await receiveFiles();
+    })();
 
     void listenVaultFsEvents((evt) => {
       if (evt.generation !== undefined && evt.generation !== tabsStore.activeVaultGeneration) return;
@@ -662,6 +694,9 @@
       });
 
     return () => {
+      unlistenMarkdownOpen?.();
+      window.removeEventListener('drop', handleFileDrop, true);
+      window.removeEventListener('dragover', handleFileDragOver, true);
       askStore.canOpen = () => true;
       cleanupSettings();
     };
@@ -679,6 +714,39 @@
   const appMissingLinkPromptParts = $derived(splitSlots(m.app_missing_link_prompt({ note: SLOT })));
   const appExternalChangeParts = $derived(splitSlots(m.app_external_change({ path: SLOT })));
   const appNothingOpenHintParts = $derived(splitSlots(m.app_nothing_open_hint({ shortcut: SLOT })));
+  $effect(() => {
+    if (pendingDrop && (pendingDrop.generation !== vaultStore.vaultGeneration || pendingDrop.root !== vaultStore.vaultSnapshot?.rootPath)) pendingDrop = null;
+  });
+
+  function handleFileDragOver(event: DragEvent) {
+    if (!event.dataTransfer?.types.includes('Files')) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = vaultStore.vaultSnapshot && !tabsStore.vaultTransition && !vaultStore.importing ? 'copy' : 'none';
+  }
+
+  function handleFileDrop(event: DragEvent) {
+    if (!event.dataTransfer?.types.includes('Files')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const snapshot = vaultStore.vaultSnapshot;
+    if (!snapshot || tabsStore.vaultTransition || closing || pendingDrop || vaultStore.importing || vaultStore.importSource) return;
+    const files = Array.from(event.dataTransfer.files);
+    if (!files.length) return;
+    settingsStore.showCommandPalette = false;
+    settingsStore.showSettings = false;
+    askStore.close();
+    aiStore.closePanel();
+    pendingDrop = { files, vault: snapshot.name, root: snapshot.rootPath, generation: vaultStore.vaultGeneration };
+  }
+
+  $effect(() => {
+    if (!aiStore.enabled) {
+      untrack(() => {
+        askStore.close();
+        if (aiStore.showPanel) aiStore.closePanel();
+      });
+    }
+  });
 </script>
 
 <svelte:window
@@ -717,7 +785,7 @@
   <div class="main-column">
     <TitleBar {sidebarVisible} />
 
-    {#if !vaultStore.vaultSnapshot && !tabsStore.scratchpadMode}
+    {#if !vaultStore.vaultSnapshot && !tabsStore.scratchpadMode && !tabsStore.openTabs.length}
       <FirstRunScreen
         recentVaults={vaultStore.recentVaults}
         errorMessage={vaultStore.onboardingError}
@@ -725,6 +793,7 @@
         onCreateVault={(parent, name) => void vaultStore.createVault(parent, name)}
         onRemoveRecentVault={(path) => void vaultStore.removeRecent(path)}
         onOpenScratchpad={() => (tabsStore.scratchpadMode = true)}
+        onOpenMarkdown={() => void vaultStore.pickAndOpenMarkdown()}
       />
     {:else}
       {#if missingWikiLinkPrompt}
@@ -912,6 +981,27 @@
     <StatusBar />
   </div>
 
+  {#if pendingDrop}
+    <Dialog label={m.import_drop_title()} variant="confirm" onClose={() => pendingDrop = null}>
+      <div class="file-import-dialog">
+        <h2>{m.import_drop_title()}</h2>
+        <p>{m.import_drop_description({ count: pendingDrop.files.length, vault: pendingDrop.vault })}</p>
+        <ul>{#each pendingDrop.files as file}<li>{file.name}</li>{/each}</ul>
+        <div class="file-import-actions">
+          <Button onclick={() => pendingDrop = null}>{m.common_cancel()}</Button>
+          <Button variant="primary" onclick={() => {
+            const request = pendingDrop;
+            pendingDrop = null;
+            if (request && vaultStore.vaultSnapshot?.rootPath === request.root && vaultStore.vaultGeneration === request.generation) {
+              void vaultStore.importMarkdownFiles(request.files);
+            }
+          }}>{m.import_confirm()}</Button>
+        </div>
+      </div>
+    </Dialog>
+  {/if}
+  {#if vaultStore.importSource}<ImportVaultDialog />{/if}
+
   {#if vaultStore.linkUpdatePrompt}
     {#await import('./lib/LinkUpdateDialog.svelte') then { default: LinkUpdateDialog }}
       <LinkUpdateDialog />
@@ -1097,6 +1187,10 @@
 </div>
 
 <style>
+  .file-import-dialog { padding: var(--space-5); max-width: 540px; }
+  .file-import-dialog ul { max-height: 180px; overflow: auto; overflow-wrap: anywhere; }
+  .file-import-actions { display: flex; justify-content: flex-end; gap: var(--space-2); margin-top: var(--space-5); }
+
   /* One flat window: sidebar | (title bar, editor, status bar). Hairlines split regions. */
   .app-shell {
     display: flex;

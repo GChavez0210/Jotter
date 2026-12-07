@@ -711,17 +711,15 @@ test('hidden and preview panes print the visible note, and stats follow focus wi
   } finally { await browser.close(); }
 });
 
-test('the right editor offers reload for dirty external changes and receives heading navigation', async () => {
+test('the right editor keeps local edits through sync changes and receives heading navigation', async () => {
   const browser = await launchBrowser();
   try {
     const page = await openHarness(browser, await bundleHarness('AppHarness'));
     await expect(page.locator('.cm-content')).toHaveCount(1);
     await page.getByRole('button',{name:'Split view',exact:true}).click();
     await page.evaluate(async()=>{await window.__review.tabsStore.handleExternalPathsChanged(['Journal.md']);});
-    const banner=page.locator('.external-reload-banner');
-    await expect(banner).toContainText('Journal.md');
-    await banner.getByRole('button',{name:'Reload from disk',exact:true}).click();
-    await expect(page.getByRole('region',{name:'Second pane'}).locator('.cm-content')).toHaveText('disk');
+    await expect(page.locator('.external-reload-banner')).toHaveCount(0);
+    await expect(page.getByRole('region',{name:'Second pane'}).locator('.cm-content')).toContainText('Journal');
     await page.evaluate(async()=>{
       const {tabsStore,control,settingsStore}=window.__review;
       settingsStore.setActivePane('secondary');
@@ -978,4 +976,132 @@ test('remote image opt-out removes HTML and diagram sources before insertion', a
   } finally {
     await browser.close();
   }
+});
+
+
+test('Markdown import accepts picker files and editor drops without inserting text', async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await openHarness(browser, await bundleHarness('AppHarness'));
+    const before = await page.evaluate(() => window.__review.tabsStore.openTabs.find(t => t.relPath === 'Work/Audit.md').content);
+    await expect(page.getByRole('button', {name: 'Import .md files', exact: true})).toBeVisible();
+    await page.locator('input[type=file][accept=".md"]').setInputFiles([
+      { name: 'External.md', mimeType: 'text/markdown', buffer: Buffer.from('# External\r\n') },
+      { name: 'Other.MD', mimeType: 'text/markdown', buffer: Buffer.from('Unicode: 日本語') },
+    ]);
+    await expect.poll(() => page.evaluate(() => window.__review.importControl.calls.length)).toBe(2);
+    await page.evaluate(() => {
+      const data = new DataTransfer();
+      data.items.add(new File(['# Dropped'], 'Dropped.md', {type: 'text/markdown'}));
+      data.items.add(new File(['ignored'], 'Other.txt', {type: 'text/plain'}));
+      document.querySelector('.cm-content').dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: data}));
+    });
+    const confirmation = page.getByRole('dialog', {name: 'Import dropped files?', exact: true});
+    await expect(confirmation).toContainText('vault');
+    assert.equal(await page.evaluate(() => window.__review.importControl.calls.length), 2);
+    await confirmation.getByRole('button', {name:'Import', exact:true}).click();
+    await expect.poll(() => page.evaluate(() => window.__review.importControl.calls.length)).toBe(3);
+    assert.deepEqual(await page.evaluate(() => window.__review.importControl.calls), [
+      {name: 'External.md', content: '# External\r\n', generation: 1},
+      {name: 'Other.MD', content: 'Unicode: 日本語', generation: 1},
+      {name: 'Dropped.md', content: '# Dropped', generation: 1},
+    ]);
+    assert.equal(await page.evaluate(() => window.__review.tabsStore.openTabs.find(t => t.relPath === 'Work/Audit.md').content), before);
+    await page.evaluate(async () => {
+      const {vaultStore, importControl} = window.__review;
+      await vaultStore.importMarkdownFiles([new File([new Uint8Array([0xff])], 'Invalid.md')]);
+      await vaultStore.importMarkdownFiles([{
+        name: 'Switched.md',
+        arrayBuffer: async () => {
+          vaultStore.vaultGeneration++;
+          return new TextEncoder().encode('previous vault').buffer;
+        },
+      }]);
+      vaultStore.vaultSnapshot = null;
+      await vaultStore.importMarkdownFiles([new File(['no vault'], 'NoVault.md')]);
+    });
+    assert.equal(await page.evaluate(() => window.__review.importControl.calls.length), 3);
+  } finally { await browser.close(); }
+});
+
+test('disabled AI hides actions and blocks shortcuts while keeping the enable switch', async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await openHarness(browser, await bundleHarness('AppHarness'));
+    await configureAsk(page);
+    await expect(page.getByRole('button', {name: 'Ask your vault', exact: true})).toBeVisible();
+    await page.evaluate(async () => {
+      const {aiStore, askStore} = window.__review;
+      askStore.open();
+      await aiStore.updateConfig(c => {c.enabled = false;});
+      const savedStatus = aiStore.status;
+      window.__review.aiControl.getStatus = async () => savedStatus;
+    });
+    await expect(page.getByRole('dialog', {name: 'Ask your vault', exact: true})).toHaveCount(0);
+    await expect(page.getByRole('button', {name: 'Ask your vault', exact: true})).toHaveCount(0);
+    await page.keyboard.press('Control+j');
+    assert.equal(await page.evaluate(() => window.__review.askStore.show), false);
+    await page.evaluate(() => window.__review.aiStore.openPanel('rewrite'));
+    assert.equal(await page.evaluate(() => window.__review.aiStore.showPanel), false);
+    await page.keyboard.press('Control+Shift+p');
+    await expect(page.getByRole('option').filter({hasText: /Ask your vault|Rewrite|Translate|Summarize|AI settings/})).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Control+,');
+    await page.getByRole('button', {name: 'AI', exact: true}).click();
+    await expect(page.getByRole('checkbox', {name: 'Use AI', exact: true})).toBeVisible();
+    await expect(page.locator('#ai-style')).toHaveCount(0);
+  } finally { await browser.close(); }
+});
+
+
+test('cancelling a dropped import writes nothing, including when the vault changes', async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await openHarness(browser, await bundleHarness('AppHarness'));
+    const drop = async () => page.evaluate(() => {
+      const data = new DataTransfer();
+      data.items.add(new File(['# External'], 'External.md', {type:'text/markdown'}));
+      window.dispatchEvent(new DragEvent('drop', {cancelable:true, dataTransfer:data}));
+    });
+    await drop();
+    const dialog = page.getByRole('dialog', {name:'Import dropped files?',exact:true});
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', {name:'Cancel',exact:true}).click();
+    assert.equal(await page.evaluate(() => window.__review.importControl.calls.length), 0);
+    await drop();
+    await page.evaluate(() => window.__review.vaultStore.vaultGeneration++);
+    await expect(dialog).toHaveCount(0);
+    assert.equal(await page.evaluate(() => window.__review.importControl.calls.length), 0);
+  } finally { await browser.close(); }
+});
+
+test('stray Markdown opens without a vault, saves to its original file, and imports only after choosing a vault', async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await openHarness(browser, await bundleHarness('AppHarness'));
+    await page.evaluate(() => {
+      window.__review.standaloneControl.picked = [{path:'/outside/Stray.md', name:'Stray.md', content:'# Stray\n', vaultRoot:null, relPath:null}];
+    });
+    await expect(page.getByRole('button', {name:'Open .md file',exact:true})).toBeVisible();
+    await page.keyboard.press('Control+Shift+o');
+    await expect.poll(() => page.evaluate(() => window.__review.vaultStore.vaultSnapshot)).toBe(null);
+    await expect(page.locator('.cm-content')).toContainText('Stray');
+    assert.equal(await page.evaluate(() => window.__review.importControl.calls.length), 0);
+    await page.evaluate(async () => {
+      const {tabsStore} = window.__review;
+      tabsStore.handleEditorDocChange('/outside/Stray.md', '# Edited stray\n');
+      await tabsStore.flushAllAutosaves();
+    });
+    assert.deepEqual(await page.evaluate(() => window.__review.standaloneControl.saves), [{path:'/outside/Stray.md', content:'# Edited stray\n'}]);
+    await page.evaluate(() => {
+      window.__review.vaultStore.recentVaults = [{path:'/destination',name:'Destination',lastOpenedMs:0}];
+    });
+    await page.getByRole('button', {name:'Import to vault',exact:true}).click();
+    const chooser = page.getByRole('dialog', {name:'Import to vault',exact:true});
+    await expect(chooser).toContainText('Stray.md');
+    assert.equal(await page.evaluate(() => window.__review.importControl.calls.length), 0);
+    await chooser.getByRole('button', {name:'Destination (/destination)',exact:true}).click();
+    await expect.poll(() => page.evaluate(() => window.__review.importControl.calls.length)).toBe(1);
+    assert.equal(await page.evaluate(() => window.__review.importControl.calls[0].content), '# Edited stray\n');
+  } finally { await browser.close(); }
 });

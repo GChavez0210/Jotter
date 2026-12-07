@@ -1,6 +1,6 @@
 <script lang="ts">
   import { defaultCaptureShortcut, defaultSummonShortcut, shortcutLabel } from './platform';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { settingsDrafts } from './settingsDrafts.svelte';
   import { getVersion } from '@tauri-apps/api/app';
   import aboutLogo from '../assets/about-jack.png';
@@ -1052,12 +1052,16 @@
                     const enabled = (e.currentTarget as HTMLInputElement).checked;
                     void aiChange(async () => {
                       await aiStore.updateConfig((c) => (c.enabled = enabled));
-                      if (enabled) await aiFolder?.offer();
+                      if (enabled) {
+                        await tick();
+                        await aiFolder?.offer();
+                      }
                     });
                   }}
                 />
               </div>
 
+              {#if aiStore.enabled}
               <div class="setting-card column-card">
                 <div class="setting-info">
                   <div class="setting-label">{m.settings_ai_provider()}</div>
@@ -1272,6 +1276,7 @@
                 </div>
               </div>
 
+              {/if}
               {#if aiError}
                 <div class="field-error" role="alert">{aiError}</div>
               {:else if aiNotice}
@@ -1279,7 +1284,7 @@
               {/if}
             {/if}
 
-            {#if vaultStore.vaultSnapshot}
+            {#if aiStore.enabled && vaultStore.vaultSnapshot}
               <AiFolder bind:this={aiFolder} />
               <div class="setting-card column-card">
                 <div class="setting-info">
@@ -1293,6 +1298,7 @@
               </div>
             {/if}
 
+            {#if aiStore.enabled}
             <div class="setting-card column-card">
               <div class="setting-info">
                 <div class="setting-label">{m.settings_mcp_title()}</div>
@@ -1322,6 +1328,7 @@
                 <div class="setting-desc" role="status">{mcpNotice}</div>
               {/if}
             </div>
+            {/if}
           </section>
         {:else if activeSection === 'system'}
           <section class="settings-section" aria-labelledby="sec-system">

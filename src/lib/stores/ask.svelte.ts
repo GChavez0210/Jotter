@@ -11,7 +11,7 @@ class AskStore {
 
   /** Opens the panel in place of any other dialog. */
   open() {
-    if (tabsStore.vaultTransition || updateStore.dialogOpen || !this.canOpen()) return;
+    if (!aiStore.enabled || tabsStore.vaultTransition || updateStore.dialogOpen || !this.canOpen()) return;
     settingsStore.showSettings = false;
     settingsStore.showCommandPalette = false;
     settingsStore.showQuickSwitcher = false;

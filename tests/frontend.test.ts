@@ -140,27 +140,17 @@ test('a late save reply cannot update the same note path in a new vault', async 
   tabsStore.resetTabs();
 });
 
-test('autosave detects an external edit even without a watcher event', async () => {
+test('autosave keeps local edits when the disk baseline has changed', async () => {
   dirtyTab(7);
-  const expected: Array<string | null | undefined> = [];
-  const { read, save } = control;
-  control.read = async (path) => ({ relPath: path, title: path, content: 'external edit' });
-  control.save = async (path, content, _generation, baseline) => {
-    expected.push(baseline);
-    return baseline === 'external edit' ? { relPath: path, title: path, content } : null;
-  };
+  const {save} = control;
+  const writes: string[] = [];
+  control.save = async (path, content) => { writes.push(content); return {relPath: path, title: path, content}; };
   try {
-    assert.equal(await tabsStore.flushAutosaveFor('A.md'), false);
-    assert.equal(tabsStore.openTabs[0].externalChangePending, true);
-    assert.equal(tabsStore.openTabs[0].content, 'unsaved');
-    await tabsStore.dismissExternalChangeBanner('A.md');
     assert.equal(await tabsStore.flushAutosaveFor('A.md'), true);
-    assert.deepEqual(expected, ['', 'external edit']);
-  } finally {
-    control.read = read;
-    control.save = save;
-    tabsStore.resetTabs();
-  }
+    assert.equal(tabsStore.openTabs[0].externalChangePending, false);
+    assert.equal(tabsStore.openTabs[0].content, 'unsaved');
+    assert.deepEqual(writes, ['unsaved']);
+  } finally { control.save = save; tabsStore.resetTabs(); }
 });
 
 test('clipboard mutations reject edits and document replacement, including A to B to A', () => {
@@ -1509,6 +1499,16 @@ test('saved AI rewrite choices migrate Clearer to Polish and retain distinct act
 
 test('AI command tabs retain independent results and errors when switching screens', async () => {
   const originalRun = aiControl.run;
+  const originalStatus = aiStore.status;
+  aiStore.status = {
+    config: {
+      enabled: true, provider: 'ollama', styleInstructions: '', askVaultEnabled: false,
+      embeddingProvider: 'ollama', embeddingModel: '', embeddingBaseUrl: null,
+      openaiCompatible: {baseUrl: 'http://localhost', model: 'm'},
+      anthropic: {baseUrl: 'http://localhost', model: 'm'},
+      ollama: {baseUrl: 'http://localhost', model: 'm'},
+    }, keys: [], credentialStore: 'mock', defaultStyleInstructions: '',
+  };
   aiStore.closePanel();
   const cancelledBefore = aiControl.cancels.length;
   aiControl.run = async (request) => {
@@ -1534,6 +1534,7 @@ test('AI command tabs retain independent results and errors when switching scree
   } finally {
     aiStore.closePanel();
     aiControl.run = originalRun;
+    aiStore.status = originalStatus;
   }
 });
 
@@ -1920,29 +1921,43 @@ test('restored content updates an existing tab through its platform spelling', a
 });
 
 
-test('external conflicts block autosave and close until the user keeps their edits', async () => {
-  mock.timers.enable({ apis: ['setTimeout'] });
+test('sync replays preserve local edits after autosave and do not block closing', async () => {
   dirtyTab();
   const writes: string[] = [];
-  control.save = async (path, content) => { writes.push(content); return { relPath: path, title: path, content }; };
+  const {save} = control;
+  control.save = async (path, content) => { writes.push(content); return {relPath: path, title: path, content}; };
   try {
-    tabsStore.scheduleAutosave('A.md');
     await tabsStore.handleExternalPathsChanged(['A.md']);
-    mock.timers.tick(1000);
-    await Promise.resolve();
-    assert.deepEqual(writes, []);
-    assert.equal(await tabsStore.flushAllAutosaves(), false);
-    await tabsStore.closeTab('A.md');
-    assert.equal(tabsStore.openTabs.length, 1);
+    assert.deepEqual(writes, ['unsaved']);
+    assert.equal(tabsStore.openTabs[0].externalChangePending, false);
+    assert.equal(tabsStore.openTabs[0].dirty, false);
+    await tabsStore.handleExternalPathsChanged(['A.md']);
+    assert.deepEqual(writes, ['unsaved', 'unsaved']);
     tabsStore.handleEditorDocChange('A.md', 'more local edits');
-    mock.timers.tick(1000);
-    await Promise.resolve();
-    assert.deepEqual(writes, []);
-    await tabsStore.dismissExternalChangeBanner('A.md');
-    mock.timers.tick(1000);
-    await tabsStore.flushAutosaveFor('A.md');
-    assert.deepEqual(writes, ['more local edits']);
-  } finally { tabsStore.clearAllTimers(); mock.timers.reset(); }
+    await tabsStore.handleExternalPathsChanged(['A.md']);
+    assert.deepEqual(writes, ['unsaved', 'unsaved', 'more local edits']);
+    assert.equal(await tabsStore.flushAllAutosaves(), true);
+    await tabsStore.closeTab('A.md');
+    assert.equal(tabsStore.openTabs.length, 0);
+  } finally { control.save = save; tabsStore.resetTabs(); }
+});
+
+test('a watcher read cannot replace edits typed while the read was pending', async () => {
+  dirtyTab();
+  tabsStore.openTabs[0].dirty = false;
+  const {read, save} = control;
+  let finish!: (doc: any) => void;
+  control.read = () => new Promise(resolve => finish = resolve);
+  const writes: string[] = [];
+  control.save = async (path, content) => { writes.push(content); return {relPath:path,title:path,content}; };
+  try {
+    const refresh = tabsStore.handleExternalPathsChanged(['A.md']);
+    tabsStore.handleEditorDocChange('A.md', 'typed during read');
+    finish({relPath:'A.md',title:'A',content:'stale disk copy'});
+    await refresh;
+    assert.equal(tabsStore.openTabs[0].content, 'typed during read');
+    assert.deepEqual(writes, ['typed during read']);
+  } finally { control.read = read; control.save = save; tabsStore.resetTabs(); }
 });
 
 // Extract selection to a linked note --------------------------------------------------

@@ -155,6 +155,7 @@ class AiStore {
   }
 
   openPanel(kind: AiOperationKind) {
+    if (!this.enabled) return;
     this.panelOperation = kind;
     this.showPanel = true;
     void this.ensureLoaded();

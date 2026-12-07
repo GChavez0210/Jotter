@@ -6,7 +6,7 @@
     label: string;
     onClose: () => void;
     /** `picker` sits high on the screen like a search box; `panel` is centred. */
-    variant?: 'picker' | 'panel';
+    variant?: 'picker' | 'panel' | 'confirm';
     onkeydown?: (event: KeyboardEvent) => void;
     children: Snippet;
   }
@@ -97,7 +97,8 @@
     background: var(--scrim);
   }
 
-  .scrim.panel {
+  .scrim.panel,
+  .scrim.confirm {
     align-items: center;
     padding-top: var(--space-4);
   }
@@ -117,6 +118,12 @@
     width: 560px;
     max-height: 64vh;
     align-self: flex-start;
+  }
+
+  .dialog.confirm {
+    width: 560px;
+    max-height: 84vh;
+    overflow: auto;
   }
 
   .dialog.panel {

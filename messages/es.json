@@ -1236,5 +1236,16 @@
   "ask_example_tasks": "¿Qué tareas pendientes se mencionan en estas notas?",
   "right_panel_note_short": "Nota",
   "first_run_explanation": "Una bóveda es una carpeta de archivos Markdown en tu computadora. Crea una para tus notas o abre una carpeta existente.",
-  "right_panel_trash_short": "Papelera"
+  "right_panel_trash_short": "Papelera",
+  "import_markdown": "Importar archivos .md",
+  "import_markdown_only": "Solo se pueden importar archivos Markdown (.md).",
+  "import_markdown_result": "Se importaron {count} archivo(s).",
+  "open_markdown": "Abrir archivo .md",
+  "import_to_vault": "Importar a un vault",
+  "import_choose_vault": "Elige un vault para {name}. Se importará una copia; el archivo original se conservará.",
+  "import_drop_title": "¿Importar los archivos arrastrados?",
+  "import_drop_description": "¿Importar {count} archivo(s) a {vault}? Se copiarán a la raíz del vault. Se conservarán los originales y no se sobrescribirán las notas existentes.",
+  "import_confirm": "Importar",
+  "standalone_file": "Archivo fuera de un vault",
+  "open_markdown_description": "Consulta o edita un archivo Markdown sin agregarlo a un vault."
 }
