@@ -18,6 +18,7 @@ All notable changes to Jotter are listed here, newest first. The format follows 
 
 ### Fixed
 
+- Upgrade `serde_json` to 1.0.157 to address RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 - Turning AI off hides Ask your vault, editor AI actions, command palette entries, and AI configuration controls. The enable switch remains available in Settings.
 - External updates no longer interrupt local typing with a reload prompt. Reads in progress recheck local edits before replacing editor content.
 
