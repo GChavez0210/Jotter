@@ -594,6 +594,12 @@
                     <div class="copy-mode-desc">
                       {copyModeDetails(mode).details}
                     </div>
+                    <div class="copy-mode-example">
+                      <span>{m.copy_example_label()}</span>
+                      <div class:source={mode === 'markdown_source'}>
+                        {#if mode === 'rich'}<strong>{m.copy_example_word()}</strong>{:else}{mode === 'markdown_source' ? `**${m.copy_example_word()}**` : m.copy_example_word()}{/if}<br />{m.copy_example_next()}
+                      </div>
+                    </div>
                   </div>
                 </label>
               {/each}
@@ -1996,6 +2002,22 @@
     font-size: var(--fs-12);
     line-height: var(--leading-normal);
   }
+
+  .copy-mode-example {
+    margin-top: var(--space-2);
+    color: var(--text-secondary);
+    font-size: var(--fs-12);
+  }
+
+  .copy-mode-example > div {
+    margin-top: var(--space-1);
+    padding: var(--space-2);
+    border-radius: var(--radius-control);
+    background: var(--surface-app);
+    line-height: var(--leading-normal);
+  }
+
+  .copy-mode-example .source { font-family: var(--font-mono); }
 
   .accent-swatches {
     display: flex;

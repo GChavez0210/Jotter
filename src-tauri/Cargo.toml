@@ -1,6 +1,6 @@
 [package]
 name = "jotter-desktop"
-version = "0.8.1"
+version = "0.8.2"
 description = "Desktop Markdown notes app compatible with Obsidian vaults"
 authors = ["Jotter Contributors"]
 license = "MIT"

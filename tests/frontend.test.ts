@@ -20,7 +20,7 @@ import { control, createControl, captureControl } from './ipc.mock';
 import { appStorage } from '../src/lib/appStorage';
 import { PENDING_EXTRACTION_KEY, buildExtractedNote, extractionChange, hasLinkUnsafeChars, linkTargetFor, parsePendingExtraction, splitPadding, suggestExtractName } from '../src/lib/extractNote';
 import { pinControl } from './ipc.mock';
-import { activeHeadingIndex, outlineDepths, parseOutline } from '../src/lib/outline';
+import { activeHeadingIndex, hasMatchingTitleHeading, outlineDepths, parseOutline } from '../src/lib/outline';
 import { captureEditorOperation } from '../src/lib/editorOperations';
 import { findRichBlocks } from '../src/lib/livePreviewBlocks';
 import { CalcError, evaluate, evaluateCalcBlock, formatNumber, inlineCalculation } from '../src/lib/calc';
@@ -2550,4 +2550,14 @@ test('East Asian wide characters count as two columns', () => {
   const state = tableState('|CURSOR|| 名前 | n |\n|-|-|\n| ab | 1 |\n');
   const next = applyTable(state, tableCommand(state, 'format'));
   assert.equal(next.doc.toString(), '| 名前 | n   |\n| ---- | --- |\n| ab   | 1   |\n');
+});
+
+
+test('matching title detection only compacts an opening H1 outside frontmatter and code', () => {
+  for (const content of ['# Audit\n', '\n# Audit ###\nText', '---\ntags: [work]\n---\n\n# Audit\n']) {
+    assert.equal(hasMatchingTitleHeading(content, 'Audit'), true, content);
+  }
+  for (const content of ['# Different', '## Audit', 'Paragraph\n\n# Audit', '    # Audit', '```md\n# Audit\n```', '# Audit#', '#Audit']) {
+    assert.equal(hasMatchingTitleHeading(content, 'Audit'), false, content);
+  }
 });

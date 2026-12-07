@@ -1,6 +1,16 @@
 import { markdownLanguage } from '@codemirror/lang-markdown';
 import { parseFrontmatter } from './frontmatter';
 
+/** Keeps a matching opening H1 in the document as the note's prominent title. */
+export function hasMatchingTitleHeading(markdown: string, title: string): boolean {
+  const frontmatter = parseFrontmatter(markdown);
+  const body = markdown.slice(frontmatter?.end ?? 0).replace(/^(?:[ \t]*\r?\n)*/, '');
+  const heading = /^ {0,3}#[ \t]+([^\r\n]*)/.exec(body)?.[1];
+  if (heading === undefined) return false;
+  const normalize = (text: string) => text.normalize('NFC').trim().replace(/\s+/g, ' ');
+  return normalize(heading.replace(/[ \t]+#+[ \t]*$/, '')) === normalize(title);
+}
+
 /** One ATX heading in the open note. `line` is 1-based, matching the editor's line numbers. */
 export interface OutlineHeading {
   level: number;

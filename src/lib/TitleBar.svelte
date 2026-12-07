@@ -1,6 +1,6 @@
 <script lang="ts">
   import { isLinux, isMac, shortcutLabel } from './platform';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { settingsStore } from './stores/settings.svelte';
   import { tabsStore } from './stores/tabs.svelte';
@@ -27,6 +27,41 @@
 
   let hasEditor = $derived(Boolean(tabsStore.activeTab) || tabsStore.scratchpadMode);
   let showTabs = $derived(Boolean(vaultStore.vaultSnapshot) && tabsStore.openTabs.length > 0);
+  let focusedTabPath = $state<string | null>(null);
+  let tabStopPath = $derived(
+    tabsStore.openTabs.some((tab) => tab.relPath === focusedTabPath)
+      ? focusedTabPath : tabsStore.focusedTab?.relPath ?? tabsStore.openTabs[0]?.relPath
+  );
+
+  async function handleTabKey(event: KeyboardEvent, index: number) {
+    if (event.isComposing) return;
+    const tabs = tabsStore.openTabs;
+    const target = event.currentTarget as HTMLElement;
+    const strip = target.parentElement;
+    const focusTab = (path: string | undefined) => {
+      const at = tabsStore.openTabs.findIndex((tab) => tab.relPath === path);
+      strip?.querySelectorAll<HTMLElement>('[role="tab"]')[at]?.focus();
+    };
+    if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+      event.preventDefault();
+      event.stopPropagation();
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1
+        : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+      focusedTabPath = tabs[next].relPath;
+      focusTab(focusedTabPath);
+    } else if (event.key === 'Delete' || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'w')) {
+      event.preventDefault();
+      event.stopPropagation();
+      const path = tabs[index].relPath;
+      const neighbor = tabs[index + 1]?.relPath ?? tabs[index - 1]?.relPath;
+      await tabsStore.closeTab(path);
+      await tick();
+      focusTab(tabsStore.openTabs.some((tab) => tab.relPath === path) ? path : neighbor);
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      void openInActivePane(tabs[index].relPath);
+    }
+  }
 
   function createNote() {
     const stamp = noteStamp();
@@ -107,7 +142,7 @@
 
   {#if showTabs}
     <div class="tabs" role="tablist" aria-multiselectable={settingsStore.splitVisible && settingsStore.splitMode === 'note'} aria-label={m.titlebar_open_notes()}>
-      {#each tabsStore.openTabs as tab (tab.relPath)}
+      {#each tabsStore.openTabs as tab, index (tab.relPath)}
         {@const pane = paneShowing(tab.relPath)}
         {@const active = pane !== null}
         <div
@@ -115,21 +150,13 @@
           class:active
           class:in-split={pane === 'secondary'}
           role="tab"
-          tabindex="0"
+          tabindex={tab.relPath === tabStopPath ? 0 : -1}
           aria-selected={active}
           aria-keyshortcuts="Delete"
           title={pane === 'secondary' ? m.titlebar_tab_in_split({ path: tab.relPath }) : tab.relPath}
           onclick={() => void openInActivePane(tab.relPath)}
-          onkeydown={(e) => {
-            if (e.key === 'Delete' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w')) {
-              e.preventDefault();
-              e.stopPropagation();
-              void tabsStore.closeTab(tab.relPath);
-            } else if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              void openInActivePane(tab.relPath);
-            }
-          }}
+          onfocus={() => (focusedTabPath = tab.relPath)}
+          onkeydown={(event) => void handleTabKey(event, index)}
           onauxclick={(e) => {
             if (e.button === 1) void tabsStore.closeTab(tab.relPath, e);
           }}

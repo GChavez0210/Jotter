@@ -84,7 +84,11 @@ async function auditPage(page, context) {
 
 async function configureAsk(page) {
   await page.evaluate(async () => {
-    const {aiStore, aiControl} = window.__review;
+    const {aiStore, aiControl, accessControl} = window.__review;
+    accessControl.overview = {
+      ...accessControl.overview,
+      notes: accessControl.overview.notes.map(note => ({...note, shared: !note.blocked})),
+    };
     const endpoint = {baseUrl: 'http://localhost:11434', model: 'chat-model'};
     const status = {
       config: {
@@ -216,7 +220,7 @@ test('Ask clears visible and pending answers when access changes', async () => {
     await page.getByRole('checkbox', {name: 'Whole vault', exact: true}).click();
     await page.evaluate(() => window.__finishAsk({answer: 'Revoked reply', sources: []}));
     await expect(page.locator('.answer')).toHaveCount(0);
-    await expect(page.getByRole('button', {name: 'Ask', exact: true})).toBeEnabled();
+    await expect(page.getByRole('button', {name: 'Ask', exact: true})).toBeDisabled();
   } finally { await browser.close(); }
 });
 
@@ -227,6 +231,7 @@ test('Ask selects the notes AI can read from the keyboard', async () => {
     const page = await openHarness(browser, bundle);
     await configureAsk(page);
     await page.evaluate(() => {
+      window.__review.accessControl.overview.notes.forEach(note => {note.shared = false;});
       window.__review.askControl.status = async () => ({notesToEmbed: 0, notesToRemove: 0, notesTotal: 0});
       window.__review.askStore.open();
     });
@@ -559,6 +564,7 @@ test('the app has no accessibility violations in its main states', async () => {
     await expect(page.getByRole('region', {name: 'Second pane'})).toBeVisible();
     found.push(...await auditPage(page, `${theme}: split view`));
 
+    await page.locator('.note-actions summary').first().click();
     await page.getByRole('button', {name: 'Version history', exact: true}).first().click();
     await expect(page.getByRole('dialog', {name: /Version history/})).toBeVisible();
     found.push(...await auditPage(page, `${theme}: version history`));
@@ -645,7 +651,7 @@ test('split commands, close, history, and keyboard targets follow the focused no
     await right.locator('.cm-content').click();
     await page.keyboard.press('Control+w');
     await expect(page.getByRole('tab', {name:'Audit', exact:true})).toBeVisible();
-    await expect(page.getByRole('tab', {name:'Journal', exact:true})).toHaveCount(0);
+    await expect(page.getByRole('tab', {name: /^Journal(?: Unsaved changes)?$/})).toHaveCount(0);
     // Delete closes the named tab even when it is not the selected note.
     await page.getByRole('tab', {name:'Audit', exact:true}).focus();
     await page.keyboard.press('Delete');
@@ -663,6 +669,7 @@ test('a failed flush preserves edits and never invokes restore; successful resto
       tabsStore.handleEditorDocChange('Work/Audit.md', '# Pending unsaved edit\n');
       control.save = async () => {throw Error('disk full');};
     });
+    await page.locator('.note-actions summary').click();
     await page.getByRole('button', {name:'Version history',exact:true}).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog.locator('.row.del')).toContainText('Pending unsaved edit');
@@ -753,6 +760,162 @@ test('search ignores cleared replies and Enter never opens stale or invisible re
   } finally { await browser.close(); }
 });
 
+
+test('search reports failure, retries, and ignores a stale rejection after clearing', async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await openHarness(browser, await bundleHarness('SearchHarness'));
+    const input = page.getByRole('searchbox');
+    await input.fill('budget');
+    await expect.poll(() => page.evaluate(() => window.__review.pending.length)).toBe(1);
+    await page.evaluate(() => window.__review.pending[0].reject(Error('Index unavailable')));
+    await expect(page.getByRole('alert')).toHaveText('Could not search your notes. Try again.');
+    await expect(page.locator('.search-summary')).not.toContainText('0 results');
+    await page.getByRole('button', {name: 'Retry search', exact: true}).click();
+    await expect.poll(() => page.evaluate(() => window.__review.pending.length)).toBe(2);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await page.evaluate(() => window.__review.pending[1].resolve([]));
+    await expect(page.locator('.empty-hint')).toContainText('budget');
+    await input.fill('next');
+    await expect.poll(() => page.evaluate(() => window.__review.pending.length)).toBe(3);
+    await input.fill('');
+    await page.evaluate(() => window.__review.pending[2].reject(Error('Late failure')));
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(page.getByRole('button', {name: 'Retry search'})).toHaveCount(0);
+  } finally { await browser.close(); }
+});
+
+test('note tabs use one tab stop, arrow navigation, manual activation, and close focus recovery', async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await openHarness(browser, await bundleHarness('AppHarness'));
+    const audit = page.getByRole('tab', {name: 'Audit', exact: true});
+    const journal = page.getByRole('tab', {name: /^Journal(?: Unsaved changes)?$/});
+    await audit.focus();
+    await audit.press('ArrowRight');
+    await expect(journal).toBeFocused();
+    await expect(page.locator('[role="tab"][tabindex="0"]')).toHaveCount(1);
+    assert.equal(await page.evaluate(() => window.__review.tabsStore.activeTabPath), 'Work/Audit.md');
+    await journal.press('Home');
+    await expect(audit).toBeFocused();
+    await audit.press('End');
+    await expect(journal).toBeFocused();
+    await journal.press('Enter');
+    assert.equal(await page.evaluate(() => window.__review.tabsStore.activeTabPath), 'Journal.md');
+    await journal.focus();
+    await journal.press('Delete');
+    await expect(journal).toHaveCount(0);
+    await expect(audit).toBeFocused();
+  } finally { await browser.close(); }
+});
+
+test('copy mode stays visible and settings show matching selection and paste examples', async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await openHarness(browser, await bundleHarness('AppHarness'));
+    const mode = page.getByRole('combobox', {name: 'Default copy mode', exact: true});
+    await expect(mode).toBeVisible();
+    await mode.selectOption('rich');
+    assert.equal(await page.evaluate(() => window.__review.settingsStore.copyMode), 'rich');
+    await page.keyboard.press('Control+,');
+    await page.getByRole('button', {name: 'Copy', exact: true}).click();
+    await expect(page.getByRole('radio', {name: /^Rich/})).toBeChecked();
+    await expect(page.locator('.copy-mode-example')).toHaveCount(3);
+    await expect(page.locator('.copy-mode-example .source')).toHaveText('**Idea**Next step');
+    await page.keyboard.press('Escape');
+    await page.evaluate(() => window.__review.i18n.setPreference('es'));
+    await expect(page.getByRole('combobox', {name: 'Modo de copia predeterminado', exact: true})).toHaveValue('rich');
+    await expect(page.getByRole('button', {name: 'Abrir nota…', exact: false})).toBeVisible();
+    await expect(page.getByRole('button', {name: 'Buscar en contenido', exact: true})).toBeVisible();
+  } finally { await browser.close(); }
+});
+
+test('matching note titles stay compact and note actions work without hover', async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await openHarness(browser, await bundleHarness('AppHarness'));
+    const original = await page.evaluate(() => window.__review.tabsStore.activeTab.content);
+    await expect(page.locator('.note-header .file-name')).toHaveText('Audit');
+    await expect(page.locator('.note-header h1')).toHaveCount(0);
+    const actions = page.locator('.note-actions summary');
+    await actions.focus();
+    await actions.press('Enter');
+    const history = page.getByRole('button', {name: 'Version history', exact: true});
+    await expect(history).toBeVisible();
+    await history.focus();
+    await history.press('Escape');
+    await expect(actions).toBeFocused();
+    await expect(history).not.toBeVisible();
+    await actions.click();
+    await page.getByRole('button', {name: 'Add property', exact: true}).click();
+    await expect(page.locator('.properties input:focus')).toHaveCount(1);
+    assert.equal(await page.evaluate(() => window.__review.tabsStore.activeTab.content), original);
+  } finally { await browser.close(); }
+});
+
+test('Ask requires readable notes and examples fill the composer without submitting', async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await openHarness(browser, await bundleHarness('AppHarness'));
+    await configureAsk(page);
+    await page.evaluate(() => {
+      window.__review.accessControl.overview.notes.forEach(note => {note.shared = false;});
+      window.__askCalls = 0;
+      window.__review.askControl.ask = async () => {window.__askCalls++; return {answer: 'Answer', sources: []};};
+      window.__review.askStore.open();
+    });
+    await expect(page.getByRole('heading', {name: 'Select notes AI can read', exact: true})).toBeVisible();
+    await page.locator('#ask-question').fill('Question');
+    await expect(page.getByRole('button', {name: 'Ask', exact: true})).toBeDisabled();
+    await page.locator('#ask-question').press('Enter');
+    assert.equal(await page.evaluate(() => window.__askCalls), 0);
+    await page.getByRole('checkbox', {name: 'Whole vault', exact: true}).click();
+    const example = 'What decisions are recorded in these notes?';
+    await page.getByRole('button', {name: example, exact: true}).click();
+    await expect(page.locator('#ask-question')).toHaveValue(example);
+    await expect(page.locator('#ask-question')).toBeFocused();
+    assert.equal(await page.evaluate(() => window.__askCalls), 0);
+    await page.getByRole('button', {name: 'Ask', exact: true}).click();
+    await expect(page.locator('.answer')).toHaveText('Answer');
+    assert.equal(await page.evaluate(() => window.__askCalls), 1);
+    await page.getByRole('checkbox', {name: 'Whole vault', exact: true}).click();
+    await expect(page.locator('.answer, .asked')).toHaveCount(0);
+    await expect(page.getByRole('heading', {name: 'Select notes AI can read', exact: true})).toBeVisible();
+  } finally { await browser.close(); }
+});
+
+test('welcome explains vaults and keeps creating and opening folders reachable in both languages', async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await openHarness(browser, await bundleHarness('AppHarness'));
+    await page.evaluate(() => {
+      window.__review.tabsStore.openTabs = [];
+      window.__review.tabsStore.activeTabPath = null;
+      window.__review.vaultStore.vaultSnapshot = null;
+    });
+    await page.setViewportSize({width: 480, height: 720});
+    const violations = [];
+    for (const locale of ['en', 'es']) {
+      await page.evaluate(l => window.__review.i18n.setPreference(l), locale);
+      await expect(page.locator('.vault-explanation')).toBeVisible();
+      const create = page.getByRole('button', {name: locale === 'en' ? 'Create my notes' : 'Crear mis primeras notas', exact: true});
+      const open = page.getByRole('button', {name: locale === 'en' ? 'Open existing folder' : 'Abrir carpeta existente', exact: true});
+      await expect(create).toBeVisible();
+      await expect(open).toBeVisible();
+      const [createBox, openBox] = await Promise.all([create.boundingBox(), open.boundingBox()]);
+      assert.ok(createBox.y < openBox.y);
+      await create.click();
+      await expect(page.getByRole('textbox', {name: locale === 'en' ? 'Parent folder' : 'Carpeta contenedora', exact: true})).toBeVisible();
+      for (const input of await page.locator('.inline-form input').all()) {
+        assert.ok((await input.boundingBox()).height >= 32);
+      }
+      violations.push(...await auditPage(page, `${locale}: create notes`));
+      assert.equal(await page.locator('.onboarding-container').evaluate(el => el.scrollWidth <= el.clientWidth), true);
+      await create.click();
+    }
+    assert.deepEqual(violations, [], JSON.stringify(violations, null, 2));
+  } finally { await browser.close(); }
+});
 
 test('choosing a capture profile sends a selection without writing the secondary settings snapshot', async () => {
   const browser = await launchBrowser();

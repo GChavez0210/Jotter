@@ -1,6 +1,7 @@
 <script lang="ts">
   import { clipboardStore } from './stores/clipboard.svelte';
-  import { settingsStore } from './stores/settings.svelte';
+  import { COPY_MODE_LABELS, settingsStore } from './stores/settings.svelte';
+  import type { CopyMode } from './types';
   import { tabsStore } from './stores/tabs.svelte';
   import { vaultStore } from './stores/vault.svelte';
   import { updateStore } from './stores/updates.svelte';
@@ -59,7 +60,18 @@
     </span>
 
     {#if tabsStore.focusedTab || tabsStore.scratchpadMode}
-      <span class="item">{settingsStore.editingMode === 'live' ? m.titlebar_live() : m.editing_mode_source()}</span>
+      <label class="copy-mode">
+        <span>{m.copy_mode_selector()}</span>
+        <select
+          aria-label={m.settings_copy_mode()}
+          value={settingsStore.copyMode}
+          onchange={(event) => settingsStore.setCopyMode(event.currentTarget.value as CopyMode)}
+        >
+          {#each ['markdown_source', 'plain', 'rich'] as const as mode}
+            <option value={mode}>{COPY_MODE_LABELS[mode].label}</option>
+          {/each}
+        </select>
+      </label>
       <span class="item">
         {#if tabsStore.docStats.selectedChars > 0}
           {m.status_selected({ count: tabsStore.docStats.selectedChars })} ·
@@ -140,5 +152,27 @@
   .item {
     flex: none;
     white-space: nowrap;
+  }
+
+  .copy-mode {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    flex: none;
+  }
+
+  select {
+    max-width: 150px;
+    min-height: 24px;
+    border: 1px solid var(--line-control);
+    border-radius: var(--radius-control);
+    background: var(--surface-editor);
+    color: var(--text-primary);
+    font: inherit;
+  }
+
+  @media (max-width: 640px) {
+    .status-bar { gap: var(--space-2); }
+    .crumbs { display: none; }
   }
 </style>

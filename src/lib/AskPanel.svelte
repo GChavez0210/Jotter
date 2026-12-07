@@ -33,6 +33,8 @@
   let phase = $state<'idle' | 'indexing' | 'asking'>('idle');
 
   const cited = $derived(answer ? citeAnswer(answer.answer, answer.sources) : null);
+  const selectedCount = $derived(overview?.notes.filter((note) => note.shared && !note.blocked).length ?? 0);
+  const canAsk = $derived(enabled && selectedCount > 0 && !!question.trim() && phase === 'idle');
   const pending = $derived(!!status && (status.notesToEmbed > 0 || status.notesToRemove > 0));
   const destination = $derived.by(() => {
     if (!config) return '';
@@ -46,6 +48,9 @@
   function accessChanged() {
     accessGeneration++;
     answer = null;
+    asked = '';
+    error = '';
+    notice = '';
     void refreshStatus();
   }
 
@@ -81,7 +86,7 @@
   }
 
   async function ask() {
-    if (!enabled || !question.trim() || phase !== 'idle') return;
+    if (!canAsk) return;
     const sent = question;
     error = '';
     notice = '';
@@ -164,6 +169,25 @@
 
         <div class="chat">
           <div class="thread">
+            {#if !asked && !error && phase === 'idle'}
+              <div class="welcome">
+                {#if !overview}
+                  <p>{m.ask_loading_access()}</p>
+                {:else if selectedCount === 0}
+                  <h3>{m.ask_select_notes()}</h3>
+                  <p>{m.ask_select_notes_hint()}</p>
+                {:else}
+                  <h3>{m.ask_welcome()}</h3>
+                  <p>{m.ask_examples_hint()}</p>
+                  {#each [m.ask_example_decisions(), m.ask_example_tasks()] as example}
+                    <button type="button" class="example" onclick={() => {
+                      question = example;
+                      document.getElementById('ask-question')?.focus();
+                    }}>{example}</button>
+                  {/each}
+                {/if}
+              </div>
+            {/if}
             {#if asked}<div class="asked">{asked}</div>{/if}
             {#if phase === 'asking'}<div class="muted" role="status">{m.ask_searching()}</div>{/if}
             {#if error}<div class="error" role="alert">{error}</div>{/if}
@@ -215,7 +239,7 @@
                 }
               }}
             ></textarea>
-            <Button type="submit" variant="primary" icon="sparkle" disabled={phase !== 'idle' || !question.trim()}>
+            <Button type="submit" variant="primary" icon="sparkle" disabled={!canAsk}>
               {m.ask_submit()}
             </Button>
           </form>
@@ -324,6 +348,36 @@
     overflow-wrap: anywhere;
     user-select: text;
   }
+
+  .welcome {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin-block: auto;
+    padding-block: var(--space-4);
+  }
+
+  .welcome h3 {
+    color: var(--text-primary);
+    font: 600 var(--fs-17) / var(--leading-normal) var(--font-ui);
+    letter-spacing: normal;
+    text-transform: none;
+  }
+
+  .welcome p { margin: 0; color: var(--text-muted); }
+
+  .example {
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--line-control);
+    border-radius: var(--radius-card);
+    background: var(--surface-editor);
+    color: var(--text-secondary);
+    text-align: left;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .example:hover { background: var(--surface-hover); color: var(--text-primary); }
 
   .answer {
     line-height: 2;

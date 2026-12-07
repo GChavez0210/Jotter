@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from './ui/Icon.svelte';
+  import Button from './ui/Button.svelte';
   import { searchVault } from './ipc';
   import { tabsStore } from './stores/tabs.svelte';
   import { vaultStore } from './stores/vault.svelte';
@@ -10,6 +11,8 @@
   const noMatchParts = $derived(splitSlots(m.search_no_match({ query: SLOT })));
   let results = $state<SearchHit[]>([]);
   let searching = $state(false);
+  let failed = $state(false);
+  let retry = $state(0);
   let searchInputEl: HTMLInputElement | undefined = $state();
   let resultsEl: HTMLUListElement | undefined = $state();
   let searchSeq = 0;
@@ -40,8 +43,11 @@
     const q = query.trim();
     const version = vaultStore.indexVersion;
     void version;
+    void retry;
 
     const mine = ++searchSeq;
+    failed = false;
+    results = [];
     if (!q) {
       results = [];
       searching = false;
@@ -57,7 +63,7 @@
           if (mine === searchSeq) results = hits;
         })
         .catch(() => {
-          if (mine === searchSeq) results = [];
+          if (mine === searchSeq) failed = true;
         })
         .finally(() => {
           if (mine === searchSeq) searching = false;
@@ -152,7 +158,7 @@
       <div class="search-summary">
         {#if searching}
           {m.search_searching()}
-        {:else}
+        {:else if !failed}
           {m.search_count({ count: results.length })}
         {/if}
       </div>
@@ -164,6 +170,11 @@
       <div class="empty-hint">
         {m.search_empty_hint()}
         <span class="syntax-hint">{m.search_syntax_hint()}</span>
+      </div>
+    {:else if failed}
+      <div class="empty-hint">
+        <p role="alert">{m.search_failed()}</p>
+        <Button onclick={() => retry++}>{m.search_retry()}</Button>
       </div>
     {:else if !searching && results.length === 0}
       <div class="empty-hint">
