@@ -19,10 +19,12 @@
     fill?: boolean;
     /** Show icons alone, for narrow windows. Options without an icon keep their label. */
     compact?: boolean;
+    /** Keep labels visible beneath icons in a narrow panel. */
+    stacked?: boolean;
     onchange: (value: T) => void;
   }
 
-  let { options, value, label, fill = false, compact = false, onchange }: Props = $props();
+  let { options, value, label, fill = false, compact = false, stacked = false, onchange }: Props = $props();
 
   function handleKeydown(event: KeyboardEvent, index: number) {
     const step = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 0;
@@ -35,7 +37,7 @@
   }
 </script>
 
-<div class="segmented" class:fill role="radiogroup" aria-label={label}>
+<div class="segmented" class:fill class:stacked role="radiogroup" aria-label={label}>
   {#each options as option, index (option.value)}
     {@const iconOnly = compact && Boolean(option.icon)}
     <button
@@ -94,6 +96,16 @@
   .segmented.fill {
     box-sizing: border-box;
     width: 100%;
+  }
+
+  .stacked button {
+    flex-direction: column;
+    gap: var(--space-1);
+    height: auto;
+    min-height: 44px;
+    padding: 6px var(--space-1);
+    font-size: var(--fs-12);
+    white-space: normal;
   }
 
   .fill button {

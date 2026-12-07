@@ -7,19 +7,19 @@
   import { tagColor } from './tagColor';
   import PropertiesPanel from './PropertiesPanel.svelte';
   import type { TextChange } from './frontmatter';
+  import { hasMatchingTitleHeading } from './outline';
   import { i18n, m } from './i18n.svelte';
 
   interface Props {
     /** The pane's own note, or `null` for the scratchpad. */
     tab: OpenTab | null;
-    /** Word count of the pane's own editor, since each pane counts its own text. */
-    words: number;
     /** Applies a frontmatter edit through the editor, so it joins the undo history. */
     onEdit?: (change: TextChange) => void;
   }
 
-  let { tab, words, onEdit }: Props = $props();
+  let { tab, onEdit }: Props = $props();
   let addingProperty = $state(false);
+  let actions: HTMLDetailsElement | undefined = $state();
 
   // Same rule as the indexer (links.rs): '#' at line start or after whitespace,
   // then letters, digits, '_', '-' or '/', with at least one non-digit.
@@ -51,7 +51,27 @@
   });
 
   let content = $derived(tab?.content ?? tabsStore.scratchpadContent);
-  let hasFrontmatter = $derived(/^---[ \t]*\r?\n/.test(content));
+  let compactTitle = $derived(hasMatchingTitleHeading(content, title));
+
+  $effect(() => {
+    void tab?.relPath;
+    addingProperty = false;
+    if (actions) actions.open = false;
+  });
+
+  function closeActions(restoreFocus = false) {
+    if (!actions) return;
+    actions.open = false;
+    if (restoreFocus) actions.querySelector('summary')?.focus();
+  }
+
+  function handleActionKey(event: KeyboardEvent) {
+    if (event.key === 'Escape' && actions?.open) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeActions(true);
+    }
+  }
 
   let tagText = $state('');
   $effect(() => {
@@ -84,7 +104,36 @@
   }
 </script>
 
-<h1 class="title">{title}</h1>
+<svelte:window onpointerdown={(event) => {
+  if (event.target instanceof Node && !actions?.contains(event.target)) closeActions();
+}} />
+
+<div class="heading">
+  {#if compactTitle}
+    <div class="file-name"><Icon name="file-text" size={14} />{title}</div>
+  {:else}
+    <h1 class="title">{title}</h1>
+  {/if}
+  {#if (tab && settingsStore.versionHistory) || onEdit}
+    <details class="note-actions" bind:this={actions}>
+      <summary onkeydown={handleActionKey}><Icon name="dots-three" size={16} />{m.note_actions()}</summary>
+      <div class="action-list">
+        {#if tab && settingsStore.versionHistory}
+          <button type="button" onkeydown={handleActionKey} onclick={() => {
+            closeActions();
+            settingsStore.openVersionHistory(tab.relPath);
+          }}><Icon name="clock-counter-clockwise" size={14} />{m.version_open()}</button>
+        {/if}
+        {#if onEdit}
+          <button type="button" onkeydown={handleActionKey} disabled={addingProperty} onclick={() => {
+            closeActions();
+            addingProperty = true;
+          }}><Icon name="plus" size={14} />{m.prop_add_property()}</button>
+        {/if}
+      </div>
+    </details>
+  {/if}
+</div>
 <div class="meta">
   {#if folder}
     <span class="meta-item"><Icon name="folder-simple" size={13} />{folder}</span>
@@ -92,26 +141,11 @@
   {#if edited}
     <span class="meta-item">{edited}</span>
   {/if}
-  <span class="meta-item">{m.word_count({ count: words })}</span>
   {#each tags as tag (tag)}
     <button type="button" class="chip" title={m.note_show_tagged({ tag })} onclick={() => showTag(tag)}>
       <span class="dot" style:background={tagColor(tag)}></span>{tag}
     </button>
   {/each}
-  {#if tab && settingsStore.versionHistory}
-    <button
-      type="button"
-      class="meta-action"
-      onclick={() => settingsStore.openVersionHistory(tab.relPath)}
-    >
-      <Icon name="clock-counter-clockwise" size={12} />{m.version_open()}
-    </button>
-  {/if}
-  {#if onEdit && !hasFrontmatter && !addingProperty}
-    <button type="button" class="meta-action" onclick={() => (addingProperty = true)}>
-      <Icon name="plus" size={12} />{m.prop_add_property()}
-    </button>
-  {/if}
 </div>
 {#if onEdit}
   <PropertiesPanel {content} {onEdit} bind:adding={addingProperty} />
@@ -119,10 +153,12 @@
 
 <style>
   .title {
-    margin: 0 0 var(--space-3);
+    margin: 0;
     font: 600 var(--fs-32) / 1.2 var(--font-display);
     letter-spacing: -0.01em;
     text-wrap: balance;
+    min-width: 0;
+    overflow-wrap: anywhere;
     color: var(--text-primary);
   }
 
@@ -160,31 +196,68 @@
     color: var(--text-primary);
   }
 
-  .meta-action {
+  .heading {
+    display: flex;
+    align-items: start;
+    justify-content: space-between;
+    gap: var(--space-3);
+    margin-bottom: var(--space-3);
+  }
+
+  .file-name {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    height: 22px;
-    padding: 0 6px;
-    border: 0;
-    border-radius: 4px;
-    background: transparent;
+    gap: var(--space-1);
+    padding-top: 6px;
+    overflow-wrap: anywhere;
     color: var(--text-muted);
+    font-size: var(--fs-13);
+  }
+
+  .note-actions {
+    position: relative;
+    flex: none;
+    font: var(--fs-12) var(--font-ui);
+  }
+
+  summary,
+  .action-list button {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-height: 28px;
+    padding: var(--space-1) var(--space-2);
+    border: 0;
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: var(--text-secondary);
     font: inherit;
     cursor: pointer;
-    opacity: 0;
-    transition: opacity 120ms;
   }
 
-  .meta:hover .meta-action,
-  .meta-action:focus-visible {
-    opacity: 1;
-  }
+  summary { list-style: none; }
+  summary::-webkit-details-marker { display: none; }
 
-  .meta-action:hover {
-    background: var(--surface-app);
+  summary:hover,
+  .action-list button:hover {
+    background: var(--surface-hover);
     color: var(--text-primary);
   }
+
+  .action-list {
+    position: absolute;
+    top: 100%;
+    right: 0;
+    z-index: 10;
+    width: max-content;
+    padding: var(--space-1);
+    border: 1px solid var(--line-control);
+    border-radius: var(--radius-card);
+    background: var(--surface-raised);
+    box-shadow: var(--shadow-popover);
+  }
+
+  .action-list button { width: 100%; }
 
   .dot {
     width: 6px;

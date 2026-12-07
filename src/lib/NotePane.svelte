@@ -72,7 +72,6 @@
   {#snippet header()}
     <NoteHeader
       {tab}
-      words={stats.words}
       onEdit={(change) => editor?.applyChange(change)}
     />
   {/snippet}

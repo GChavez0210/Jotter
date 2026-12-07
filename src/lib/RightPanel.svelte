@@ -21,13 +21,13 @@
     <div class="panel-tabs">
       <Segmented
         fill
-        compact
+        stacked
         label={m.right_panel_tabs()}
         value={settingsStore.rightPanelTab}
         options={[
-          { value: 'note', label: m.right_panel_tab_note(), icon: 'list-bullets' },
+          { value: 'note', label: m.right_panel_note_short(), icon: 'list-bullets', title: m.right_panel_tab_note() },
           { value: 'calendar', label: m.sidebar_view_calendar(), icon: 'calendar-blank' },
-          { value: 'trash', label: m.sidebar_view_trash(), icon: 'trash' },
+          { value: 'trash', label: m.right_panel_trash_short(), icon: 'trash', title: m.sidebar_view_trash() },
         ]}
         onchange={(tab) => settingsStore.showRightPanelTab(tab)}
       />

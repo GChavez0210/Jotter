@@ -126,6 +126,12 @@ export const accessControl = {
 export const aiAccessOverview = async () => accessControl.overview;
 export const aiAccessSet = async (path: string, shared: boolean) => {
   accessControl.sets.push([path, shared]);
+  const includes = (candidate: string) => !path || candidate === path || candidate.startsWith(`${path}/`);
+  accessControl.overview = {
+    vaultShared: path ? accessControl.overview.vaultShared : shared,
+    folders: accessControl.overview.folders.map(folder => includes(folder.path) ? {...folder, shared} : folder),
+    notes: accessControl.overview.notes.map(note => includes(note.path) && !note.blocked ? {...note, shared} : note),
+  };
   return accessControl.overview;
 };
 export const folderControl = {

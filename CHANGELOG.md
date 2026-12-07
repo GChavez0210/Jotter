@@ -4,6 +4,22 @@ All notable changes to Jotter are listed here, newest first. The format follows 
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-06
+
+### Changed
+
+- **Copy mode stays visible.** Choose Markdown source, Plain, or Rich from the status bar. Settings → Copy shows an example of each format.
+- **Note headers show one prominent title.** When the note starts with an H1 matching its file name, the header shows the file name as compact metadata. The Markdown file stays unchanged.
+- **Note actions stay visible.** Open version history or add a property from the Note actions menu. The word count stays in the status bar.
+- **Navigation uses clearer labels.** Open note searches note names; Search content searches their text. The right panel labels its Note, Calendar, and Trash sections.
+- **First-run setup explains vaults.** Creating a notes folder is the primary action, with opening an existing folder alongside it. Forms keep usable input sizes in narrow windows.
+- **Ask your vault offers guidance.** Select readable notes before sending a question, or use an example to fill the composer. Access changes clear the previous question and answer.
+
+### Fixed
+
+- Search failures show an error and a retry action instead of reporting no matches. Cleared and superseded searches ignore late replies and errors.
+- Note tabs support Left/Right, Home/End, and Enter or Space, with one tab stop and focus recovery after closing a tab.
+
 ## [0.8.1] - 2026-11-27
 
 ### Added

@@ -10,7 +10,7 @@ Jotter's defining feature is **clipboard line break preservation**: copying text
 
 Most Markdown editors and webview-based apps either collapse single `\n` line breaks into spaces (CommonMark soft-break rule), wrap paragraphs in `<p>` tags (which adds unwanted 8pt–12pt spacing in Word and Gmail), collapse leading indentation spaces in HTML targets, or copy dark-mode background colors onto the clipboard.
 
-Jotter solves this by routing every copy (`Ctrl+C`) and cut (`Ctrl+X`) operation through Rust (`arboard`) with three selectable modes (accessible from the top command bar or **Settings → Copy**):
+Jotter solves this by routing every copy (`Ctrl+C`) and cut (`Ctrl+X`) operation through Rust (`arboard`) with three selectable modes (accessible from the **Copy** selector in the status bar or **Settings → Copy**):
 
 | Copy Mode | Clipboard Formats Written | Best For | How It Works |
 | :--- | :--- | :--- | :--- |
@@ -64,7 +64,7 @@ sum                # 73.5, every result since the last blank line
 `name = expression` assigns a variable for later lines. `sum` and `total` add up the results since the last blank line, and `prev` holds the previous result. `#` and `//` start comments. Results are not saved in the file, except in HTML export and Print to PDF, which write each result after its line.
 
 ### Properties
-The note header shows the note's YAML frontmatter as a form. Each property has a type: text, list, number, checkbox, date, or date and time. Click a property's icon to change its type. **Add property** appears when you hover over the line under the title. Edits change only that property's lines in the file, so comments and formatting elsewhere in the frontmatter stay as they are, and `Ctrl+Z` undoes them. Values the form cannot edit, such as nested maps, show as read-only text; edit them in Source mode. Live mode hides the raw YAML; Source mode shows it.
+The note header shows the note's YAML frontmatter as a form. Each property has a type: text, list, number, checkbox, date, or date and time. Click a property's icon to change its type. Choose **Note actions → Add property** to add one. Edits change only that property's lines in the file, so comments and formatting elsewhere in the frontmatter stay as they are, and `Ctrl+Z` undoes them. Values the form cannot edit, such as nested maps, show as read-only text; edit them in Source mode. Live mode hides the raw YAML; Source mode shows it.
 
 ### Extract Selection to a Note
 Select text in a note, then run **Extract Selection to Note** from the command palette. Jotter asks for a name and a folder, which start as the selection's first line and the current note's folder. It creates the note, replaces the selection with a `[[link]]`, and by default adds an `Extracted from [[Source]].` line to the new note. A selection that already starts with a `# Heading` keeps that heading as the title.

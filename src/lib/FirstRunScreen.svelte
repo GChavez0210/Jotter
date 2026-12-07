@@ -85,11 +85,79 @@
       </div>
     </div>
 
+    <p class="vault-explanation">{m.first_run_explanation()}</p>
+
     {#if errorMessage}
       <div class="error-banner" role="alert">{errorMessage}</div>
     {/if}
 
     <div class="primary-actions">
+      <div class="action-row">
+        <div class="action-info">
+          <div class="action-title">{m.first_run_create_title()}</div>
+          <div class="action-desc">
+            {m.first_run_create_desc()}
+          </div>
+        </div>
+        <Button
+          variant="primary"
+          icon="plus"
+          onclick={() => (mode = mode === 'create' ? 'welcome' : 'create')}
+        >
+          {m.first_run_create_vault()}
+        </Button>
+      </div>
+
+      {#if mode === 'create'}
+        <form class="inline-form" onsubmit={submitCreateVault}>
+          <label class="form-field">
+            <span class="field-label">{m.first_run_vault_name()}</span>
+            <input
+              type="text"
+              class="fluent-input"
+              aria-invalid={Boolean(vaultNameError)}
+              placeholder={m.first_run_vault_name_placeholder()}
+              bind:value={createVaultName}
+              required
+            />
+            {#if vaultNameError}
+              <span class="error-banner" role="alert">{vaultNameError}</span>
+            {/if}
+          </label>
+          <div class="form-field">
+            <span class="field-label">{m.first_run_parent_folder()}</span>
+            <div class="input-with-btn">
+              <input
+                type="text"
+                class="fluent-input"
+                placeholder="C:\Users\you\Documents"
+                aria-label={m.first_run_parent_folder()}
+                bind:value={createParentPath}
+                required
+              />
+              <Button
+                onclick={handleBrowseParentClick}
+              >
+                {m.common_browse()}
+              </Button>
+            </div>
+          </div>
+          <div class="form-actions">
+            <Button
+              onclick={() => (mode = 'welcome')}
+            >
+              {m.common_cancel()}
+            </Button>
+            <Button
+              variant="primary"
+              type="submit"
+              disabled={Boolean(vaultNameError)}
+            >
+              {m.app_create_and_open()}
+            </Button>
+          </div>
+        </form>
+      {/if}
       <div class="action-row">
         <div class="action-info">
           <div class="action-title">{m.first_run_open_title()}</div>
@@ -99,7 +167,6 @@
         </div>
         <div class="action-buttons">
           <Button
-            variant="primary"
             icon="folder-open"
             onclick={handleOpenVaultClick}
           >
@@ -138,71 +205,6 @@
               type="submit"
             >
               {m.common_open_folder()}
-            </Button>
-          </div>
-        </form>
-      {/if}
-
-      <div class="action-row">
-        <div class="action-info">
-          <div class="action-title">{m.first_run_create_title()}</div>
-          <div class="action-desc">
-            {m.first_run_create_desc()}
-          </div>
-        </div>
-        <Button
-          icon="plus"
-          onclick={() => (mode = mode === 'create' ? 'welcome' : 'create')}
-        >
-          {m.first_run_create_vault()}
-        </Button>
-      </div>
-
-      {#if mode === 'create'}
-        <form class="inline-form" onsubmit={submitCreateVault}>
-          <label class="form-field">
-            <span class="field-label">{m.first_run_vault_name()}</span>
-            <input
-              type="text"
-              class="fluent-input"
-              aria-invalid={Boolean(vaultNameError)}
-              placeholder={m.first_run_vault_name_placeholder()}
-              bind:value={createVaultName}
-              required
-            />
-            {#if vaultNameError}
-              <span class="error-banner" role="alert">{vaultNameError}</span>
-            {/if}
-          </label>
-          <div class="form-field">
-            <span class="field-label">{m.first_run_parent_folder()}</span>
-            <div class="input-with-btn">
-              <input
-                type="text"
-                class="fluent-input"
-                placeholder="C:\Users\you\Documents"
-                bind:value={createParentPath}
-                required
-              />
-              <Button
-                onclick={handleBrowseParentClick}
-              >
-                {m.common_browse()}
-              </Button>
-            </div>
-          </div>
-          <div class="form-actions">
-            <Button
-              onclick={() => (mode = 'welcome')}
-            >
-              {m.common_cancel()}
-            </Button>
-            <Button
-              variant="primary"
-              type="submit"
-              disabled={Boolean(vaultNameError)}
-            >
-              {m.app_create_and_open()}
             </Button>
           </div>
         </form>
@@ -305,6 +307,12 @@
     font-size: var(--fs-13);
   }
 
+  .vault-explanation {
+    margin: 0;
+    color: var(--text-secondary);
+    line-height: var(--leading-normal);
+  }
+
   .primary-actions {
     display: flex;
     flex-direction: column;
@@ -376,6 +384,7 @@
     flex: 1;
     min-width: 0;
     height: 32px;
+    min-height: 32px;
     padding: 0 var(--space-3);
     border: 1px solid var(--line-control);
     border-radius: var(--radius-card);
@@ -488,5 +497,9 @@
 
   .link-btn:hover {
     text-decoration-color: currentColor;
+  }
+  @media (max-width: 640px) {
+    .action-row, .action-buttons { flex-wrap: wrap; }
+    .action-row { align-items: flex-start; }
   }
 </style>
