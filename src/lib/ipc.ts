@@ -152,8 +152,8 @@ export async function renameEntry(
   return invoke<RenameEntryResult>('rename_entry', { oldRelPath, newRelPath });
 }
 
-export async function deleteEntry(relPath: string): Promise<VaultSnapshot> {
-  return invoke<VaultSnapshot>('delete_entry', { relPath });
+export async function deleteEntry(relPath: string, vaultGeneration?: number, expectedContent?: string): Promise<VaultSnapshot> {
+  return invoke<VaultSnapshot>('delete_entry', { relPath, vaultGeneration, expectedContent });
 }
 
 export async function queryCalendarDays(
@@ -177,8 +177,13 @@ export async function planLinkUpdates(
   return invoke<LinkUpdatePlan>('plan_link_updates', { oldRelPath, newRelPath });
 }
 
-export async function applyLinkEdits(relPath: string, edits: TextEdit[], plannedContent: string | null): Promise<AppliedEdits> {
-  return invoke<AppliedEdits>('apply_link_edits', { relPath, edits, plannedContent });
+/** The text edits that renaming or merging a tag makes in every note that uses it. */
+export async function planTagRenames(fromTag: string, toTag: string): Promise<LinkUpdatePlan> {
+  return invoke<LinkUpdatePlan>('plan_tag_renames', { fromTag, toTag });
+}
+
+export async function applyLinkEdits(relPath: string, edits: TextEdit[], plannedContent: string | null, vaultGeneration?: number): Promise<AppliedEdits> {
+  return invoke<AppliedEdits>('apply_link_edits', { relPath, edits, plannedContent, vaultGeneration });
 }
 
 /** A rename-with-links the CLI left unfinished, reported once and cleared. */

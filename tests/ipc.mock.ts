@@ -73,7 +73,16 @@ export const createNote = (path: string, content?: string, _vaultGeneration?: nu
   createControl.calls.push(path);
   return captureControl.create(path, content);
 };
-export const deleteEntry = async () => {};
+export const deleteControl = {
+  calls: [] as string[],
+  run: async (_relPath: string, _vaultGeneration?: number, _expectedContent?: string): Promise<import('../src/lib/types').VaultSnapshot> => ({
+    rootPath: 'V', name: 'V', tree: [], noteCount: 0,
+  }),
+};
+export const deleteEntry = async (relPath: string, vaultGeneration?: number, expectedContent?: string) => {
+  deleteControl.calls.push(relPath);
+  return deleteControl.run(relPath, vaultGeneration, expectedContent);
+};
 export const getRecentVaults = async () => [];
 export const getVaultSnapshot = () => captureControl.snapshot();
 export const rebuildVaultIndex = async () => 0;
@@ -82,10 +91,16 @@ export const removeRecentVaultEntry = async () => [];
 export const renameEntry = (oldPath: string, newPath: string) => control.rename(oldPath, newPath);
 export const linkControl = {
   plan: async (_oldPath: string, _newPath: string): Promise<import('../src/lib/types').LinkUpdatePlan> => ({ notes: [], linkCount: 0 }),
-  apply: async (_path: string, _edits: import('../src/lib/types').TextEdit[], _plannedContent?: string | null): Promise<import('../src/lib/types').AppliedEdits> => ({ applied: 0, skipped: 0, reverse: [], updated: null }),
+  apply: async (_path: string, _edits: import('../src/lib/types').TextEdit[], _plannedContent?: string | null, _vaultGeneration?: number): Promise<import('../src/lib/types').AppliedEdits> => ({ applied: 0, skipped: 0, reverse: [], updated: null }),
 };
 export const planLinkUpdates = (oldPath: string, newPath: string) => linkControl.plan(oldPath, newPath);
-export const applyLinkEdits = (path: string, edits: import('../src/lib/types').TextEdit[], plannedContent?: string | null) => linkControl.apply(path, edits, plannedContent);
+export const tagControl = {
+  plan: async (_from: string, _to: string): Promise<import('../src/lib/types').LinkUpdatePlan> => ({
+    notes: [], linkCount: 0,
+  }),
+};
+export const planTagRenames = (from: string, to: string) => tagControl.plan(from, to);
+export const applyLinkEdits = (path: string, edits: import('../src/lib/types').TextEdit[], plannedContent?: string | null, vaultGeneration?: number) => linkControl.apply(path, edits, plannedContent, vaultGeneration);
 export const agentRenameControl = { pending: null as { from: string; to: string } | null };
 export const takePendingAgentRename = async () => {
   const pending = agentRenameControl.pending;

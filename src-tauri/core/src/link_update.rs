@@ -370,12 +370,12 @@ fn plan_entry_move(
     plan
 }
 
-fn unit_len(c: char, after_cr: bool) -> usize {
+pub(crate) fn unit_len(c: char, after_cr: bool) -> usize {
     if c == '\n' && after_cr { 0 } else { c.len_utf16() }
 }
 
 /// Converts ascending byte offsets into editor units.
-fn units_at(content: &str, sorted_bytes: &[usize]) -> Vec<usize> {
+pub(crate) fn units_at(content: &str, sorted_bytes: &[usize]) -> Vec<usize> {
     let mut out = Vec::with_capacity(sorted_bytes.len());
     let mut units = 0;
     let mut after_cr = false;
@@ -402,6 +402,12 @@ fn bytes_at(content: &str, sorted_units: &[usize]) -> Vec<Option<usize>> {
     let mut after_cr = false;
     let mut next = 0;
     for (idx, c) in content.char_indices() {
+        // A `\n` that follows `\r` takes no unit, and the editor never sees it, so a boundary
+        // at that unit count belongs to the byte after it, never to the line break itself.
+        if unit_len(c, after_cr) == 0 {
+            after_cr = false;
+            continue;
+        }
         while next < sorted_units.len() && sorted_units[next] <= units {
             out.push((sorted_units[next] == units).then_some(idx));
             next += 1;
@@ -631,6 +637,18 @@ mod tests {
         // The reverse edits restore the note exactly.
         let (restored, _) = apply_edits_to_string(&updated, &applied.reverse);
         assert_eq!(restored, all[1].1);
+    }
+
+    #[test]
+    fn an_edit_at_the_start_of_a_line_after_crlf_still_applies() {
+        // The line break takes one unit, so the second line's first character is at unit 6.
+        let note = "first\r\n[[Old]]\r\nlast";
+        let plan = plan_from_notes(&notes(&[("Old.md", "x"), ("A.md", note)]), &[], "Old.md", "New.md");
+        let edits = &plan.notes[0].edits;
+        assert_eq!((edits[0].from, edits[0].to), (8, 11));
+        let (updated, applied) = apply_edits_to_string(note, edits);
+        assert_eq!(updated, "first\r\n[[New]]\r\nlast");
+        assert_eq!(applied.applied, 1);
     }
 
     #[test]

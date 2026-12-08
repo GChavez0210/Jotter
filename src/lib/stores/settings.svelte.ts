@@ -4,6 +4,7 @@ import { defaultCaptureShortcut, defaultSummonShortcut } from '../platform';
 import { m } from '../i18n.svelte';
 import { normalizeTemplatesFolder } from '../templates';
 import { INBOX_PROFILE_ID, readProfiles, type CaptureProfile } from '../captureProfiles';
+import { readFormatRules, type FormatRuleId } from '../mdFormat';
 import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window';
 import { rightPanelFitsWindow, sidebarFitsWindow, splitFitsWindow, titleBarIsCompact, widthForSidebar } from '../layout';
 import { designTokens, isAccentPresetId, type AccentPresetId } from '../designTokens';
@@ -103,6 +104,8 @@ export class SettingsStore {
   taskReminders = $state(true);
   /** Keep a copy of a note's text before each save, so earlier versions can be restored. */
   versionHistory = $state(true);
+  /** The Markdown formatting rules **Format note** applies, opted into one by one. */
+  formatRules = $state<FormatRuleId[]>([]);
   /** Ask the release feed for a newer version at startup and once a day. */
   autoUpdateCheck = $state(true);
   /** Load images that notes link from web addresses. Off by default for privacy. */
@@ -657,6 +660,15 @@ export class SettingsStore {
     this.persist('jotter.versionHistory', String(enabled));
   }
 
+  /** Opts into or out of one formatting rule. Unknown ids are ignored. */
+  setFormatRule(id: FormatRuleId, enabled: boolean) {
+    const next = enabled
+      ? [...new Set([...this.formatRules, id])]
+      : this.formatRules.filter((rule) => rule !== id);
+    this.formatRules = next;
+    this.persist('jotter.formatRules', JSON.stringify(next));
+  }
+
   setAutoUpdateCheck(enabled: boolean) {
     this.autoUpdateCheck = enabled;
     this.persist('jotter.autoUpdateCheck', String(enabled));
@@ -839,6 +851,11 @@ export class SettingsStore {
         this.captureProfiles = savedProfiles ? readProfiles(JSON.parse(savedProfiles)) : [];
       } catch {
         this.captureProfiles = [];
+      }
+      try {
+        this.formatRules = readFormatRules(JSON.parse(appStorage.getItem('jotter.formatRules') ?? '[]'));
+      } catch {
+        this.formatRules = [];
       }
       const savedProfile = appStorage.getItem('jotter.quickCaptureProfile');
       this.quickCaptureProfile =

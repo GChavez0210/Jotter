@@ -55,6 +55,7 @@
     "allow-get-note-cards",
     "allow-get-vault-health",
     "allow-plan-link-updates",
+    "allow-plan-tag-renames",
     "allow-apply-link-edits",
     "allow-take-pending-agent-rename",
     "allow-pick-task-calendar-path",

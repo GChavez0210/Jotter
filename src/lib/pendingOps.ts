@@ -14,8 +14,11 @@ const PENDING_OPS_KEY = 'jotter.pendingOps';
 
 export type PendingOp =
   | { kind: 'extract'; source: string; dest: string; startedMs: number }
+  | { kind: 'extractUndo'; source: string; dest: string; startedMs: number }
   | { kind: 'linkUpdate'; from: string; to: string; startedMs: number }
   | { kind: 'linkUndo'; count: number; startedMs: number }
+  | { kind: 'tagRename'; from: string; to: string; startedMs: number }
+  | { kind: 'tagUndo'; count: number; startedMs: number }
   | { kind: 'import'; vault: string; startedMs: number };
 
 export type PendingOpKind = PendingOp['kind'];
@@ -27,7 +30,15 @@ export type PendingOpInput = DistributiveOmit<PendingOp, 'startedMs'>;
 const STALE_MS = 24 * 60 * 60 * 1000;
 
 function isOpKind(value: string): value is PendingOpKind {
-  return value === 'extract' || value === 'linkUpdate' || value === 'linkUndo' || value === 'import';
+  return (
+    value === 'extract' ||
+    value === 'extractUndo' ||
+    value === 'linkUpdate' ||
+    value === 'linkUndo' ||
+    value === 'tagRename' ||
+    value === 'tagUndo' ||
+    value === 'import'
+  );
 }
 
 function isValidOp(value: unknown): value is PendingOp {
@@ -36,10 +47,13 @@ function isValidOp(value: unknown): value is PendingOp {
   if (typeof op.startedMs !== 'number' || !Number.isFinite(op.startedMs)) return false;
   switch (op.kind) {
     case 'extract':
+    case 'extractUndo':
       return typeof op.source === 'string' && typeof op.dest === 'string';
+    case 'tagRename':
     case 'linkUpdate':
       return typeof op.from === 'string' && typeof op.to === 'string';
     case 'linkUndo':
+    case 'tagUndo':
       return typeof op.count === 'number' && Number.isSafeInteger(op.count) && op.count >= 0;
     case 'import':
       return typeof op.vault === 'string';

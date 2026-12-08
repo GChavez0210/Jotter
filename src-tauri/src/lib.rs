@@ -19,6 +19,7 @@ pub use jotter_core::recycle;
 pub mod reminders;
 pub use jotter_core::search;
 pub use jotter_core::semantic;
+pub use jotter_core::tag_rename;
 pub mod snippets;
 pub mod spell;
 pub use jotter_core::tasks;
@@ -829,11 +830,22 @@ fn rename_entry(
 }
 
 #[tauri::command(async)]
-fn delete_entry(state: State<'_, AppState>, rel_path: String) -> Result<VaultSnapshot, String> {
+fn delete_entry(
+    state: State<'_, AppState>,
+    rel_path: String,
+    vault_generation: u64,
+    expected_content: Option<String>,
+) -> Result<VaultSnapshot, String> {
     let _operation = state.vault_operation.lock_recover();
+    if vault_generation != state.vault_generation.load(Ordering::SeqCst) {
+        return Err("The vault changed before the entry could be deleted.".into());
+    }
     let vault_root = require_active_vault(&state)?;
     let _write_lock = jotter_core::vault_lock::VaultWriteLock::acquire(&app_data_dir_of(&state), &vault_root)?;
     let clean = crate::vault::normalize_rel_path(&rel_path);
+    if let Some(expected) = expected_content {
+        vault::require_unchanged_note(&vault_root, &clean, &expected)?;
+    }
     mark_self_write(&state.recent_self_writes, &clean);
 
     let snapshot = delete_vault_entry(&vault_root, &clean)?;
@@ -1016,6 +1028,23 @@ async fn plan_link_updates(
     .map_err(|e| format!("Link scan failed: {e}"))?
 }
 
+/// Plans the text edits that renaming or merging a tag makes in every note that uses it.
+#[tauri::command]
+async fn plan_tag_renames(
+    state: State<'_, AppState>,
+    from_tag: String,
+    to_tag: String,
+) -> Result<crate::link_update::LinkUpdatePlan, String> {
+    let vault_root = require_active_vault(&state)?;
+    let operation = Arc::clone(&state.vault_operation);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = operation.lock_recover();
+        crate::tag_rename::plan_tag_renames(&vault_root, &from_tag, &to_tag)
+    })
+    .await
+    .map_err(|e| format!("Tag scan failed: {e}"))?
+}
+
 /// Applies planned link edits to a note that is not open in the editor. The write is marked
 /// as the app's own; the frontend adopts the returned text into any background tab.
 #[tauri::command(async)]
@@ -1024,8 +1053,12 @@ fn apply_link_edits(
     rel_path: String,
     edits: Vec<crate::link_update::TextEdit>,
     planned_content: Option<String>,
+    vault_generation: u64,
 ) -> Result<crate::link_update::AppliedEdits, String> {
     let _operation = state.vault_operation.lock_recover();
+    if vault_generation != state.vault_generation.load(Ordering::SeqCst) {
+        return Err("The vault changed before the edits could be applied.".into());
+    }
     let vault_root = require_active_vault(&state)?;
     let _write_lock = jotter_core::vault_lock::VaultWriteLock::acquire(&app_data_dir_of(&state), &vault_root)?;
     // The rewritten note keeps its previous text in version history, as it does for the CLI.
@@ -2108,6 +2141,7 @@ pub fn run() {
             get_note_cards,
             get_vault_health,
             plan_link_updates,
+            plan_tag_renames,
             apply_link_edits,
             take_pending_agent_rename,
             pick_task_calendar_path,

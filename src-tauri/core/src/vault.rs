@@ -589,6 +589,18 @@ pub fn rename_with_history(
     Ok((renamed, rules))
 }
 
+/// Checks a note immediately before trashing it. The caller holds the vault write lock
+/// through both this check and the deletion, so another Jotter writer cannot replace it.
+pub fn require_unchanged_note(vault_root: &Path, rel_path: &str, expected: &str) -> Result<(), String> {
+    let (path, clean) = resolve_safe_vault_path(vault_root, rel_path)?;
+    let current = fs::read_to_string(path)
+        .map_err(|error| format!("Cannot verify '{clean}' before deleting: {error}"))?;
+    if current.replace("\r\n", "\n") != expected.replace("\r\n", "\n") {
+        return Err(format!("Cannot delete '{clean}': the note changed since it was created."));
+    }
+    Ok(())
+}
+
 /// Sends a note or folder inside `vault_root` to the system trash via the `trash` crate.
 pub fn delete_vault_entry(vault_root: &Path, rel_path: &str) -> Result<VaultSnapshot, String> {
     let (abs_path, clean_rel) = resolve_safe_vault_path(vault_root, rel_path)?;
@@ -664,6 +676,20 @@ pub fn remove_recent_vault(storage_file: &Path, path_to_remove: &str) -> Vec<Rec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trash_precondition_refuses_changed_missing_and_outside_notes() {
+        let vault = tempfile::tempdir().unwrap();
+        let path = vault.path().join("Extracted.md");
+        fs::write(&path, "original\r\ntext").unwrap();
+        require_unchanged_note(vault.path(), "Extracted.md", "original\ntext").unwrap();
+        fs::write(&path, "later CLI edit").unwrap();
+        assert!(require_unchanged_note(vault.path(), "Extracted.md", "original\ntext").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "later CLI edit");
+        fs::remove_file(&path).unwrap();
+        assert!(require_unchanged_note(vault.path(), "Extracted.md", "original").is_err());
+        assert!(require_unchanged_note(vault.path(), "../Outside.md", "original").is_err());
+    }
 
     /// Removes a fixture this test sent to the real trash, so test runs do not pile up there.
     /// macOS cannot list its trash, so the fixture stays there.

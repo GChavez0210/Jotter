@@ -9,9 +9,10 @@
   interface Props {
     activeRelPath: string | null;
     onSelectFile: (relPath: string) => void;
+    onRenameTag: (tag: string, tags: string[]) => void;
   }
 
-  let { activeRelPath, onSelectFile }: Props = $props();
+  let { activeRelPath, onSelectFile, onRenameTag }: Props = $props();
 
   // Rows are keyed by their position in the tree, since a note can appear under several tags.
   let expanded = $state<Record<string, boolean>>({});
@@ -22,6 +23,19 @@
 
   let tree = $derived(buildTagTree(noteCardsStore.cards));
   let byPath = $derived(new Map(noteCardsStore.cards.map((c) => [c.path, c])));
+
+  /** Every tag path in the tree, for the rename dialog's merge hint. */
+  let allTags = $derived.by(() => {
+    const out: string[] = [];
+    const walk = (nodes: TagNode[]) => {
+      for (const node of nodes) {
+        out.push(node.tag);
+        walk(node.children);
+      }
+    };
+    walk(tree.roots);
+    return out;
+  });
 
   function toggle(key: string) {
     expanded = { ...expanded, [key]: !expanded[key] };
@@ -67,11 +81,22 @@
 {#snippet tagRow(node: TagNode, depth: number)}
   {@const key = `#${node.tag}`}
   <li>
-    <button type="button" class="row tag-row" style:padding-left="{depth * 14 + 4}px" aria-expanded={!!expanded[key]} onclick={() => toggle(key)}>
-      <span class="chevron"><Icon name={expanded[key] ? 'caret-down' : 'caret-right'} size={12} /></span>
-      <span class="label static"><Icon name="tag" size={14} /><span>{node.name}</span></span>
-      <span class="count">{node.total}</span>
-    </button>
+    <div class="tag-line">
+      <button type="button" class="row tag-row" style:padding-left="{depth * 14 + 4}px" aria-expanded={!!expanded[key]} onclick={() => toggle(key)}>
+        <span class="chevron"><Icon name={expanded[key] ? 'caret-down' : 'caret-right'} size={12} /></span>
+        <span class="label static"><Icon name="tag" size={14} /><span>{node.name}</span></span>
+        <span class="count">{node.total}</span>
+      </button>
+      <button
+        type="button"
+        class="rename"
+        aria-label={m.tag_rename_action({ tag: node.tag })}
+        title={m.tag_rename_action({ tag: node.tag })}
+        onclick={() => onRenameTag(node.tag, allTags)}
+      >
+        <Icon name="pencil-simple" size={12} />
+      </button>
+    </div>
     {#if expanded[key]}
       <ul>
         {#each node.children as child (child.tag)}
@@ -153,6 +178,36 @@
 
   .tag-row {
     cursor: pointer;
+  }
+
+  .tag-line {
+    display: flex;
+    align-items: center;
+  }
+
+  .tag-line .row {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .rename {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-control);
+    background: none;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .rename:hover {
+    background: var(--surface-hover);
+    color: var(--text-primary);
   }
 
   .chevron {

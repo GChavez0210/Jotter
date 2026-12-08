@@ -17,6 +17,7 @@
   interface Props {
     onFormat: (cmd: MarkdownFormatCommandId) => void;
     onExtractSelection: () => void;
+    onFormatNote: () => void;
     onCopyTrigger: () => void;
     onPastePlainTrigger: () => void;
     onRefreshInspector: () => void;
@@ -28,6 +29,7 @@
   let {
     onFormat,
     onExtractSelection,
+    onFormatNote,
     onCopyTrigger,
     onPastePlainTrigger,
     onRefreshInspector,
@@ -321,6 +323,12 @@
       action: onExtractSelection,
     }] : []),
     {
+      id: 'fmt-note',
+      category: m.cmd_cat_format(),
+      label: m.cmd_format_note(),
+      action: onFormatNote,
+    },
+    {
       id: 'table-format',
       category: m.cmd_cat_format(),
       label: m.cmd_table_format(),
@@ -518,6 +526,26 @@
                   category: m.cmd_cat_vault(),
                   label: m.cmd_undo_link_update(),
                   action: () => void vaultStore.undoLinkUpdate(),
+                },
+              ]
+            : []),
+          ...(vaultStore.lastExtraction
+            ? [
+                {
+                  id: 'undo-extraction',
+                  category: m.cmd_cat_vault(),
+                  label: m.cmd_undo_extraction(),
+                  action: () => void vaultStore.undoLastExtraction(),
+                },
+              ]
+            : []),
+          ...(vaultStore.lastTagRename
+            ? [
+                {
+                  id: 'undo-tag-rename',
+                  category: m.cmd_cat_vault(),
+                  label: m.cmd_undo_tag_rename(),
+                  action: () => void vaultStore.undoTagRename(),
                 },
               ]
             : []),

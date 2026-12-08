@@ -17,9 +17,9 @@ import { EditorState } from '@codemirror/state';
 import { tabsStore } from '../src/lib/stores/tabs.svelte';
 import { vaultStore, fillDailyTemplate } from '../src/lib/stores/vault.svelte';
 import { clipboardStore } from '../src/lib/stores/clipboard.svelte';
-import { control, createControl, captureControl, agentRenameControl } from './ipc.mock';
+import { control, createControl, captureControl, agentRenameControl, deleteControl, linkControl, tagControl } from './ipc.mock';
 import { appStorage } from '../src/lib/appStorage';
-import { PENDING_EXTRACTION_KEY, buildExtractedNote, extractionChange, hasLinkUnsafeChars, linkTargetFor, parsePendingExtraction, splitPadding, suggestExtractName } from '../src/lib/extractNote';
+import { PENDING_EXTRACTION_KEY, buildExtractedNote, extractionChange, hasLinkUnsafeChars, linkTargetFor, parsePendingExtraction, planExtractionUndo, splitPadding, suggestExtractName } from '../src/lib/extractNote';
 import { listPendingOps, parsePendingOps, recordPendingOp, removePendingOp } from '../src/lib/pendingOps';
 import { pinControl } from './ipc.mock';
 import { activeHeadingIndex, hasMatchingTitleHeading, outlineDepths, parseOutline } from '../src/lib/outline';
@@ -57,6 +57,8 @@ import { createTableExtension, displayWidth, parseTableAt, splitRow, tableComman
 import { fillTemplate, findTemplatePrompts, listTemplates, noteStamp, templateUsesClipboard } from '../src/lib/templates';
 import { CapturePlanError, INBOX_PROFILE_ID, MAX_PROFILES, isProfilesValue, planCapture, presetProfile, readProfiles, type CapturePresetKind, type CaptureProfile } from '../src/lib/captureProfiles';
 import { captureEdit, normalizeCaptureNote } from '../src/lib/quickCapture';
+import { FORMAT_RULE_IDS, formatNote, readFormatRules } from '../src/lib/mdFormat';
+import { isValidTagName, sameTagName } from '../src/lib/tagRename';
 import { editsMatch, reverseEdits, setOpenNoteEditApplier } from '../src/lib/linkUpdates';
 import { linkControl } from './ipc.mock';
 import { collectCheckableWords, findCheckableWords, matchDictionaries, resolveNoteLanguages } from '../src/lib/spellcheck';
@@ -2193,7 +2195,607 @@ test('extraction rejects an unsafe backlink before writing and permits disabling
   assert.equal((await vaultStore.extractToNote({ ...args, backLink: false })).replaced, true);
 }));
 
+// Undo the extraction across both files --------------------------------------------------
+
+const noEdits = { applied: 0, skipped: 0, reverse: [], updated: null };
+
+function resetUndoState() {
+  resetExtractionState();
+  tabsStore.resetTabs(vaultStore.vaultGeneration);
+  setOpenNoteEditApplier(null);
+  deleteControl.calls.length = 0;
+  deleteControl.run = async () => ({ rootPath: 'V', name: 'V', tree: [], noteCount: 0 });
+  linkControl.apply = async () => ({ ...noEdits });
+  control.read = async (path: string) => ({ relPath: path, title: path, content: 'disk' });
+  vaultStore.lastExtraction = null;
+}
+
+test('the extraction undo plan finds the single link, or refuses when it is gone or ambiguous', () => {
+  const doc = 'before\n\n[[Notes/Moved]]\n\nafter';
+  const from = doc.indexOf('[[Notes/Moved]]');
+  assert.deepEqual(planExtractionUndo(doc, '[[Notes/Moved]]', 'moved text'), {
+    kind: 'restore',
+    edit: { from, to: from + '[[Notes/Moved]]'.length, expected: '[[Notes/Moved]]', insert: 'moved text' },
+  });
+  assert.equal(planExtractionUndo('before\n\nafter', '[[Notes/Moved]]', 'x').kind, 'absent');
+  assert.equal(planExtractionUndo('[[Notes/Moved]] and [[Notes/Moved]]', '[[Notes/Moved]]', 'x').kind, 'ambiguous');
+});
+
+test('undoing an extraction puts the text back and trashes the new note', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  let link = '';
+  const applied: { path: string; edits: unknown[]; planned: unknown }[] = [];
+  linkControl.apply = async (path, edits, planned) => {
+    applied.push({ path, edits, planned });
+    return { applied: 1, skipped: 0, reverse: [], updated: 'updated' };
+  };
+  await vaultStore.extractToNote({ ...extractArgs((chosen) => { link = chosen; return true; }) });
+  control.read = async (path: string) => ({
+    relPath: path,
+    title: path,
+    content: path === 'Notes/Moved.md'
+      ? '# Moved\n\nmoved text\n\nExtracted from [[Notes/Source]].\n'
+      : `before\n\n${link}\n\nafter`,
+  });
+  await vaultStore.undoLastExtraction();
+  const from = `before\n\n`.length;
+  assert.deepEqual(applied, [{
+    path: 'Notes/Source.md',
+    edits: [{ from, to: from + link.length, expected: link, insert: 'moved text' }],
+    planned: `before\n\n${link}\n\nafter`,
+  }]);
+  assert.deepEqual(deleteControl.calls, ['Notes/Moved.md']);
+  assert.equal(vaultStore.lastExtraction, null);
+  assert.equal(listPendingOps().length, 0);
+}));
+
+test('the undo record is on disk before either file changes', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  let link = '';
+  await vaultStore.extractToNote({ ...extractArgs((chosen) => { link = chosen; return true; }) });
+  control.read = async (path: string) => ({
+    relPath: path, title: path,
+    content: path === 'Notes/Moved.md' ? '# Moved\n\nmoved text\n\nExtracted from [[Notes/Source]].\n' : `before\n\n${link}\n\nafter`,
+  });
+  linkControl.apply = async () => {
+    assert.deepEqual(listPendingOps().map((op) => op.kind), ['extractUndo']);
+    return { applied: 1, skipped: 0, reverse: [], updated: 'updated' };
+  };
+  await vaultStore.undoLastExtraction();
+  assert.equal(listPendingOps().length, 0);
+}));
+
+test('a source the user already undid only gets the note removed', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  await vaultStore.extractToNote(extractArgs(() => true));
+  control.read = async (path: string) => ({
+    relPath: path, title: path,
+    content: path === 'Notes/Moved.md' ? '# Moved\n\nmoved text\n\nExtracted from [[Notes/Source]].\n' : 'before\n\nmoved text\n\nafter',
+  });
+  await vaultStore.undoLastExtraction();
+  assert.deepEqual(deleteControl.calls, ['Notes/Moved.md']);
+  assert.equal(vaultStore.lastExtraction, null);
+  assert.equal(listPendingOps().length, 0);
+}));
+
+test('an extracted note that changed since creation stops the undo before any write', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  await vaultStore.extractToNote(extractArgs(() => true));
+  control.read = async (path: string) => ({
+    relPath: path, title: path,
+    content: path === 'Notes/Moved.md' ? '# Moved\n\nedited later\n' : 'before\n\n[[Notes/Moved]]\n\nafter',
+  });
+  await vaultStore.undoLastExtraction();
+  assert.deepEqual(deleteControl.calls, []);
+  assert.equal(listPendingOps().length, 0);
+  assert.ok(vaultStore.lastExtraction);
+}));
+
+test('an ambiguous link stops the undo before any write', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  let link = '';
+  await vaultStore.extractToNote({ ...extractArgs((chosen) => { link = chosen; return true; }) });
+  control.read = async (path: string) => ({
+    relPath: path, title: path,
+    content: path === 'Notes/Moved.md' ? '# Moved\n\nmoved text\n\nExtracted from [[Notes/Source]].\n' : `x ${link} y ${link} z`,
+  });
+  await vaultStore.undoLastExtraction();
+  assert.deepEqual(deleteControl.calls, []);
+  assert.equal(listPendingOps().length, 0);
+  assert.ok(vaultStore.lastExtraction);
+}));
+
+test('a source that refuses the restore keeps the note for a retry', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  let link = '';
+  await vaultStore.extractToNote({ ...extractArgs((chosen) => { link = chosen; return true; }) });
+  control.read = async (path: string) => ({
+    relPath: path, title: path,
+    content: path === 'Notes/Moved.md' ? '# Moved\n\nmoved text\n\nExtracted from [[Notes/Source]].\n' : `before\n\n${link}\n\nafter`,
+  });
+  linkControl.apply = async () => ({ applied: 0, skipped: 1, reverse: [], updated: null });
+  await vaultStore.undoLastExtraction();
+  assert.deepEqual(deleteControl.calls, []);
+  assert.ok(vaultStore.lastExtraction);
+  // The record goes away when the undo stops on its own.
+  assert.equal(listPendingOps().length, 0);
+}));
+
+test('an extraction whose replacement was refused is not recorded for undo', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  await vaultStore.extractToNote(extractArgs(() => false));
+  assert.equal(vaultStore.lastExtraction, null);
+  await vaultStore.undoLastExtraction();
+  assert.deepEqual(deleteControl.calls, []);
+}));
+
+test('an extraction record never undoes against another vault', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  try {
+    tabsStore.resetTabs();
+    await vaultStore.extractToNote(extractArgs(() => true));
+    assert.ok(vaultStore.lastExtraction);
+    await vaultStore.openVaultByPath('B');
+    assert.equal(vaultStore.lastExtraction, null);
+    await vaultStore.undoLastExtraction();
+    assert.deepEqual(deleteControl.calls, []);
+  } finally {
+    tabsStore.resetTabs();
+  }
+}));
+
+test('a late extraction creation cannot restore the previous vault or its undo record', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  vaultStore.vaultGeneration = 10;
+  tabsStore.resetTabs(10);
+  const originalCreate = createControl.create;
+  let finish!: (result: [VaultSnapshot, import('../src/lib/types').NoteDocument]) => void;
+  let started!: () => void;
+  const creating = new Promise<void>(resolve => { started = resolve; });
+  let replaced = false;
+  try {
+    createControl.create = () => {
+      started();
+      return new Promise(resolve => { finish = resolve; });
+    };
+    const extraction = vaultStore.extractToNote(extractArgs(() => { replaced = true; return true; }));
+    const rejected = assert.rejects(extraction);
+    await creating;
+    await vaultStore.openVaultByPath('B');
+    finish([{ rootPath: 'V', name: 'V', tree: [], noteCount: 1 }, { relPath: 'Notes/Moved.md', title: 'Moved', content: 'text' }]);
+    await rejected;
+    assert.equal(vaultStore.vaultSnapshot?.rootPath, 'B');
+    assert.equal(vaultStore.lastExtraction, null);
+    assert.equal(replaced, false);
+  } finally {
+    createControl.create = originalCreate;
+  }
+}));
+
+test('an interrupted extraction undo is reported once and forgotten', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  recordPendingOp({ kind: 'extractUndo', source: 'Notes/Source.md', dest: 'Notes/Moved.md' });
+  await vaultStore.reportInterruptedOperations();
+  assert.equal(listPendingOps().length, 0);
+  assert.match(clipboardStore.statuses.at(-1) ?? '', /Notes\/Moved\.md/);
+  // A malformed record is ignored, not reported.
+  appStorage.setItem('jotter.pendingOps', JSON.stringify({ extractUndo: { startedMs: 1 } }));
+  await vaultStore.reportInterruptedOperations();
+  assert.equal(listPendingOps().length, 0);
+}));
+
+// Format note ----------------------------------------------------------------------------
+
+test('the journal rejects fresh records with missing or cross-kind fields', () => {
+  const startedMs = Date.now();
+  for (const [kind, fields] of [
+    ['extract', { source: 'S.md' }],
+    ['extractUndo', { source: 'S.md' }],
+    ['extractUndo', { from: 'S.md', to: 'D.md' }],
+    ['tagRename', { source: 'S.md' }],
+    ['tagRename', { from: 'old' }],
+  ]) {
+    assert.deepEqual(parsePendingOps(JSON.stringify({ [kind as string]: { ...fields, startedMs } })), []);
+  }
+  assert.equal(parsePendingOps(JSON.stringify({
+    extractUndo: { source: 'S.md', dest: 'D.md', startedMs },
+    tagRename: { from: 'old', to: 'new', startedMs },
+  })).length, 2);
+});
+
+test('formatting preserves code at the start of the body and literal mask characters', () => {
+  for (const code of ['    *   literal code\n', '\t*   literal code\n']) {
+    assert.equal(formatNote(code, FORMAT_RULE_IDS), code);
+    const withProperties = `---\ntitle: Test\n---\n${code}`;
+    assert.equal(formatNote(withProperties, FORMAT_RULE_IDS), withProperties);
+  }
+  for (const doc of ['text\uE000 `code`', '\uE000\uE000 `😀\uE000` tail', '<!-- \uE000 --> \uE000']) {
+    assert.equal(formatNote(doc, ['trailing-whitespace']), doc);
+    assert.equal(formatNote(formatNote(doc, FORMAT_RULE_IDS), FORMAT_RULE_IDS), doc);
+  }
+  assert.equal(formatNote('---\nIntro\n##   Heading\n---\n', ['heading-space']), '---\nIntro\n## Heading\n---\n');
+});
+
+test('extraction undo saves the restored editor text before trashing the destination', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  const originalSave = control.save;
+  let disk = '[[Moved]]';
+  try {
+    await vaultStore.extractToNote(extractArgs(() => true));
+    const last = vaultStore.lastExtraction!;
+    disk = last.link;
+    tabsStore.openTabs = [{ relPath: last.source, title: 'Source', content: last.link, savedContent: last.link, dirty: false, externalChangePending: false }];
+    control.read = async (path) => ({ relPath: path, title: path, content: last.createdContent });
+    control.save = async (path, content) => { disk = content; return { relPath: path, title: path, content }; };
+    setOpenNoteEditApplier((path, edits) => {
+      tabsStore.openTabs = tabsStore.openTabs.map(tab => ({ ...tab, content: edits[0].insert, dirty: true }));
+      tabsStore.scheduleAutosave(path);
+      return true;
+    }, path => path === last.source);
+    deleteControl.run = async (_path, generation, expected) => {
+      assert.equal(disk, last.restoreText);
+      assert.equal(generation, vaultStore.vaultGeneration);
+      assert.equal(expected, last.createdContent);
+      return { rootPath: 'V', name: 'V', tree: [], noteCount: 1 };
+    };
+    await vaultStore.undoLastExtraction();
+    assert.deepEqual(deleteControl.calls, [last.dest]);
+    assert.equal(vaultStore.lastExtraction, null);
+  } finally {
+    control.save = originalSave;
+    setOpenNoteEditApplier(null);
+    tabsStore.resetTabs();
+  }
+}));
+
+test('a failed source save keeps extraction recovery and never trashes the destination', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  const originalSave = control.save;
+  try {
+    await vaultStore.extractToNote(extractArgs(() => true));
+    const last = vaultStore.lastExtraction!;
+    tabsStore.openTabs = [{ relPath: last.source, title: 'Source', content: last.link, savedContent: last.link, dirty: false, externalChangePending: false }];
+    control.read = async (path) => ({ relPath: path, title: path, content: last.createdContent });
+    control.save = async () => { throw Error('disk full'); };
+    setOpenNoteEditApplier((_path, edits) => {
+      tabsStore.openTabs = tabsStore.openTabs.map(tab => ({ ...tab, content: edits[0].insert, dirty: true }));
+      return true;
+    }, path => path === last.source);
+    await vaultStore.undoLastExtraction();
+    assert.deepEqual(deleteControl.calls, []);
+    assert.ok(vaultStore.lastExtraction);
+    assert.equal(tabsStore.openTabs[0].dirty, true);
+    assert.deepEqual(listPendingOps().map(op => op.kind), ['extractUndo']);
+  } finally {
+    control.save = originalSave;
+    setOpenNoteEditApplier(null);
+    tabsStore.resetTabs();
+  }
+}));
+
+test('extraction undo keeps a destination changed after its initial read', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  await vaultStore.extractToNote(extractArgs(() => true));
+  const last = vaultStore.lastExtraction!;
+  let dest = last.createdContent;
+  control.read = async (path) => {
+    if (path === last.dest) return { relPath: path, title: path, content: dest };
+    dest = 'later CLI edit';
+    return { relPath: path, title: path, content: last.link };
+  };
+  linkControl.apply = async () => ({ applied: 1, skipped: 0, reverse: [], updated: last.restoreText });
+  let trashed = false;
+  deleteControl.run = async (_path, _generation, expected) => {
+    assert.equal(expected, last.createdContent);
+    if (dest !== expected) throw Error('note changed');
+    trashed = true;
+    return { rootPath: 'V', name: 'V', tree: [], noteCount: 0 };
+  };
+  await vaultStore.undoLastExtraction();
+  assert.equal(trashed, false);
+  assert.equal(dest, 'later CLI edit');
+  assert.ok(vaultStore.lastExtraction);
+}));
+
+test('typing into the destination during trash IPC keeps the tab and recreates its edited copy', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  const originalSave = control.save;
+  try {
+    await vaultStore.extractToNote(extractArgs(() => true));
+    const last = vaultStore.lastExtraction!;
+    tabsStore.openTabs = [{ relPath: last.dest, title: 'Moved', content: last.createdContent, savedContent: last.createdContent, dirty: false, externalChangePending: false }];
+    control.read = async path => ({ relPath: path, title: path, content: last.restoreText });
+    let finish!: (snapshot: VaultSnapshot) => void;
+    let started!: () => void;
+    const deleting = new Promise<void>(resolve => { started = resolve; });
+    deleteControl.run = () => {
+      started();
+      return new Promise(resolve => { finish = resolve; });
+    };
+    const undo = vaultStore.undoLastExtraction();
+    await deleting;
+    const edited = `${last.createdContent}new typing`;
+    tabsStore.openTabs = tabsStore.openTabs.map(tab => ({ ...tab, content: edited, dirty: true }));
+    finish({ rootPath: 'V', name: 'V', tree: [], noteCount: 0 });
+    await undo;
+    assert.equal(tabsStore.openTabs[0].content, edited);
+    assert.equal(tabsStore.openTabs[0].diskCopyMissing, true);
+    assert.ok(vaultStore.lastExtraction);
+    let saved = false;
+    control.save = async (path, content, _generation, expected) => {
+      assert.equal(expected, null);
+      assert.equal(content, edited);
+      saved = true;
+      return { relPath: path, title: path, content };
+    };
+    assert.equal(await tabsStore.flushAllAutosaves(), true);
+    assert.equal(saved, true);
+  } finally {
+    control.save = originalSave;
+    tabsStore.resetTabs();
+  }
+}));
+
+test('an extraction undo cannot delete from a vault opened while its source read waits', async () => withMemoryStorage(async () => {
+  resetUndoState();
+  await vaultStore.extractToNote(extractArgs(() => true));
+  const last = vaultStore.lastExtraction!;
+  let finish!: (doc: import('../src/lib/types').NoteDocument) => void;
+  let started!: () => void;
+  const reading = new Promise<void>(resolve => { started = resolve; });
+  control.read = path => {
+    if (path === last.dest) return Promise.resolve({ relPath: path, title: path, content: last.createdContent });
+    started();
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const undo = vaultStore.undoLastExtraction();
+  await reading;
+  await vaultStore.openVaultByPath('B');
+  finish({ relPath: last.source, title: 'Source', content: last.link });
+  await undo;
+  assert.deepEqual(deleteControl.calls, []);
+  assert.equal(vaultStore.lastExtraction, null);
+}));
+
+test('each formatting rule does its one job', () => {
+  assert.equal(formatNote('text  \nmore\t\nempty   line\n', ['trailing-whitespace']), 'text  \nmore\nempty   line\n');
+  assert.equal(formatNote('break  \nnext    \n', ['trailing-whitespace']), 'break  \nnext  \n');
+  assert.equal(formatNote('   \n\t\n', ['trailing-whitespace']), '\n\n');
+  assert.equal(formatNote('a\n\n\n\nb\n\n\n', ['blank-lines']), 'a\n\nb\n\n');
+  assert.equal(formatNote('\n\n\nstart\n\nend', ['blank-lines']), 'start\n\nend');
+  assert.equal(formatNote('##   Spaced\n#  Two\n#\tTabbed\n#tag\n', ['heading-space']), '## Spaced\n# Two\n# Tabbed\n#tag\n');
+  assert.equal(formatNote('## Done ##\n## Keep# kept\n## C# #\n', ['closed-atx']), '## Done\n## Keep# kept\n## C#\n');
+  assert.equal(formatNote('* one\n+ two\n* * *\n***\n*star text\n', ['list-marker']), '- one\n- two\n* * *\n***\n*star text\n');
+  assert.equal(formatNote('-   three\n1.   four\n- one\n10)   five\n', ['list-marker-space']), '- three\n1. four\n- one\n10) five\n');
+  assert.equal(formatNote('>tight\n>  spaced\n> one\n>\n', ['quote-space']), '> tight\n> spaced\n> one\n>\n');
+});
+
+test('formatting never rewrites code, comments, or frontmatter', () => {
+  const doc = [
+    '---',
+    'title:  spaced   ',
+    '---',
+    '#  Head  ',
+    'Text with `code  ` span.',
+    '<!-- a comment',
+    '   spanning  lines -->',
+    '```',
+    'code   here',
+    '',
+    '   still code',
+    '```',
+    '    indented code',
+    '',
+    '* item',
+    '',
+  ].join('\n');
+  const out = formatNote(doc, FORMAT_RULE_IDS);
+  assert.equal(out.includes('title:  spaced   '), true);
+  assert.equal(out.includes('# Head'), true);
+  assert.equal(out.includes('`code  `'), true);
+  assert.equal(out.includes('spanning  lines -->'), true);
+  assert.equal(out.includes('code   here'), true);
+  assert.equal(out.includes('   still code'), true);
+  assert.equal(out.includes('    indented code'), true);
+  assert.equal(out.includes('- item'), true);
+  // Formatting again changes nothing.
+  assert.equal(formatNote(out, FORMAT_RULE_IDS), out);
+});
+
+test('a blank line a code block covers stays, and the one after it collapses', () => {
+  const doc = 'para\n\n\n```\none\n\n\ntwo\n```\n\n\n\nafter';
+  const out = formatNote(doc, ['blank-lines']);
+  assert.equal(out, 'para\n\n```\none\n\n\ntwo\n```\n\nafter');
+});
+
+test('no rules or an empty note means no change, and stored rules are validated', () => {
+  const doc = '#  Head  \n';
+  assert.equal(formatNote(doc, []), doc);
+  assert.equal(formatNote('', FORMAT_RULE_IDS), '');
+  assert.deepEqual(readFormatRules(['quote-space', 'nope', 'quote-space']), ['quote-space']);
+  assert.deepEqual(readFormatRules('nope'), []);
+  assert.deepEqual(readFormatRules(null), []);
+});
+
+test('rules format around inline code without touching it', () => {
+  assert.equal(formatNote('## Head `x` ##  ', ['closed-atx']), '## Head `x`');
+  assert.equal(formatNote('*  item `code` tail', ['list-marker']), '- item `code` tail');
+  assert.equal(formatNote('>  quote `code`  ', ['quote-space', 'trailing-whitespace']), '> quote `code`  ');
+  assert.equal(formatNote('-   item `a<b` tail', ['list-marker-space']), '- item `a<b` tail');
+});
+
+// Rename and merge tags -------------------------------------------------------------------
+
+function resetTagRenameState() {
+  linkControl.apply = async () => ({ ...noEdits });
+  tagControl.plan = async () => ({ notes: [], linkCount: 0 });
+  vaultStore.lastTagRename = null;
+  vaultStore.vaultSnapshot = { rootPath: 'V', name: 'V', tree: [], noteCount: 0 };
+}
+
+test('a tag name is letters, numbers, _ - and /, and not a bare number', () => {
+  assert.equal(isValidTagName('work'), true);
+  assert.equal(isValidTagName('work/sub'), true);
+  assert.equal(isValidTagName('#work'), true);
+  assert.equal(isValidTagName(''), false);
+  assert.equal(isValidTagName('2024'), false);
+  assert.equal(isValidTagName('a b'), false);
+  assert.equal(isValidTagName('a]b'), false);
+  assert.equal(sameTagName('#Work', 'work'), true);
+  assert.equal(sameTagName('work', 'other'), false);
+});
+
+test('renaming a tag plans, journals, applies, and keeps the undo', async () => withMemoryStorage(async () => {
+  resetTagRenameState();
+  const applied: { path: string; edits: unknown; planned: unknown }[] = [];
+  tagControl.plan = async (from, to) => {
+    assert.equal(from, 'old');
+    assert.equal(to, 'new');
+    return {
+      linkCount: 1,
+      notes: [{ path: 'A.md', content: 'disk text', edits: [{ from: 0, to: 4, expected: '#old', insert: '#new' }] }],
+    };
+  };
+  linkControl.apply = async (path, edits, planned) => {
+    applied.push({ path, edits, planned });
+    // The recovery record is already on disk while the edits apply.
+    assert.deepEqual(listPendingOps().map((op) => op.kind), ['tagRename']);
+    return { applied: 1, skipped: 0, reverse: [{ from: 0, to: 4, expected: '#new', insert: '#old' }], updated: 'new text' };
+  };
+  const { changed, skipped } = await vaultStore.renameTag('old', 'new');
+  assert.deepEqual({ changed, skipped }, { changed: 1, skipped: 0 });
+  assert.deepEqual(applied, [{
+    path: 'A.md',
+    edits: [{ from: 0, to: 4, expected: '#old', insert: '#new' }],
+    planned: 'disk text',
+  }]);
+  assert.equal(listPendingOps().length, 0);
+  assert.ok(vaultStore.lastTagRename);
+  assert.match(clipboardStore.statuses.at(-1) ?? '', /new/);
+}));
+
+test('undoing a tag rename puts the old tags back', async () => withMemoryStorage(async () => {
+  resetTagRenameState();
+  vaultStore.lastTagRename = [
+    { path: 'A.md', reverse: [{ from: 0, to: 4, expected: '#new', insert: '#old' }], content: 'new text' },
+  ];
+  linkControl.apply = async (_path, edits) => {
+    assert.deepEqual(listPendingOps().map((op) => op.kind), ['tagUndo']);
+    assert.deepEqual(edits, [{ from: 0, to: 4, expected: '#new', insert: '#old' }]);
+    return { applied: 1, skipped: 0, reverse: [], updated: 'old text' };
+  };
+  await vaultStore.undoTagRename();
+  assert.equal(vaultStore.lastTagRename, null);
+  assert.equal(listPendingOps().length, 0);
+}));
+
+test('a tag no note uses is reported without touching anything', async () => withMemoryStorage(async () => {
+  resetTagRenameState();
+  const { changed, skipped } = await vaultStore.renameTag('gone', 'x');
+  assert.deepEqual({ changed, skipped }, { changed: 0, skipped: 0 });
+  assert.equal(listPendingOps().length, 0);
+  assert.match(clipboardStore.statuses.at(-1) ?? '', /gone/);
+}));
+
+test('an interrupted tag rename and its undo are reported once and forgotten', async () => withMemoryStorage(async () => {
+  resetTagRenameState();
+  recordPendingOp({ kind: 'tagRename', from: 'old', to: 'new' });
+  recordPendingOp({ kind: 'tagUndo', count: 3 });
+  await vaultStore.reportInterruptedOperations();
+  assert.equal(listPendingOps().length, 0);
+  const last = clipboardStore.statuses.at(-1) ?? '';
+  assert.match(last, /old/);
+  assert.match(last, /new/);
+  assert.match(last, /3/);
+}));
+
+test('a tag rename record never undoes against another vault', async () => withMemoryStorage(async () => {
+  resetTagRenameState();
+  try {
+    tabsStore.resetTabs();
+    vaultStore.lastTagRename = [{ path: 'A.md', reverse: [], content: '' }];
+    await vaultStore.openVaultByPath('B');
+    assert.equal(vaultStore.lastTagRename, null);
+    await vaultStore.undoTagRename();
+    assert.equal(listPendingOps().length, 0);
+  } finally {
+    tabsStore.resetTabs();
+  }
+}));
+
 // Template conditionals, clipboard, and capture profiles ---------------------------------
+
+test('every vault transition clears all mutation undo records', async () => withMemoryStorage(async () => {
+  tabsStore.resetTabs();
+  for (const transition of [
+    () => vaultStore.openVaultByPath('B'),
+    () => vaultStore.createVault('/parent', 'B'),
+    () => vaultStore.switchVault(),
+  ]) {
+    vaultStore.lastLinkUpdate = [{ path: 'A.md', reverse: [], content: 'old vault' }];
+    vaultStore.lastTagRename = [{ path: 'A.md', reverse: [], content: 'old vault' }];
+    vaultStore.lastExtraction = { source: 'S.md', dest: 'D.md', link: '[[D]]', restoreText: 'text', createdContent: 'text' };
+    await transition();
+    assert.equal(vaultStore.lastLinkUpdate, null);
+    assert.equal(vaultStore.lastTagRename, null);
+    assert.equal(vaultStore.lastExtraction, null);
+  }
+}));
+
+test('a tag plan cannot write after switching vaults while planning', async () => withMemoryStorage(async () => {
+  resetTagRenameState();
+  tabsStore.resetTabs(10);
+  vaultStore.vaultGeneration = 10;
+  const originalPlan = tagControl.plan;
+  const originalApply = linkControl.apply;
+  let finish!: (plan: import('../src/lib/types').LinkUpdatePlan) => void;
+  let writes = 0;
+  try {
+    tagControl.plan = () => new Promise(resolve => { finish = resolve; });
+    linkControl.apply = async () => { writes++; return { ...noEdits }; };
+    const rename = vaultStore.renameTag('old', 'new');
+    await vaultStore.openVaultByPath('B');
+    finish({ linkCount: 1, notes: [{ path: 'A.md', content: '#old', edits: [{ from: 0, to: 4, expected: '#old', insert: '#new' }] }] });
+    await rename;
+    assert.equal(writes, 0);
+    assert.equal(vaultStore.lastTagRename, null);
+    assert.equal(listPendingOps().length, 0);
+  } finally {
+    tagControl.plan = originalPlan;
+    linkControl.apply = originalApply;
+    tabsStore.resetTabs();
+  }
+}));
+
+test('a vault switch during a bulk write stops later notes and discards the old undo', async () => withMemoryStorage(async () => {
+  resetTagRenameState();
+  tabsStore.resetTabs(10);
+  vaultStore.vaultGeneration = 10;
+  const originalApply = linkControl.apply;
+  const paths: string[] = [];
+  let finish!: (result: import('../src/lib/types').AppliedEdits) => void;
+  let started!: () => void;
+  const writing = new Promise<void>(resolve => { started = resolve; });
+  try {
+    vaultStore.lastTagRename = ['A.md', 'B.md'].map(path => ({ path, content: '#new', reverse: [{ from: 0, to: 4, expected: '#new', insert: '#old' }] }));
+    linkControl.apply = (path, _edits, _content, generation) => {
+      paths.push(path);
+      assert.equal(generation, 10);
+      started();
+      return new Promise(resolve => { finish = resolve; });
+    };
+    const undo = vaultStore.undoTagRename();
+    await writing;
+    await vaultStore.openVaultByPath('B');
+    finish({ applied: 1, skipped: 0, reverse: [], updated: '#old' });
+    await undo;
+    assert.deepEqual(paths, ['A.md']);
+    assert.equal(vaultStore.lastTagRename, null);
+  } finally {
+    linkControl.apply = originalApply;
+    tabsStore.resetTabs();
+  }
+}));
 
 const NOW = new Date(2026, 10, 13, 14, 5, 9);
 
