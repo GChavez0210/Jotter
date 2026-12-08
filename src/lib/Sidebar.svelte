@@ -35,6 +35,7 @@
     onRenameEntry: (oldRelPath: string, newRelPath: string) => void;
     onDeleteEntry: (relPath: string) => void;
     onSwitchVault: () => void;
+    onRenameTag: (tag: string, tags: string[]) => void;
   }
 
   let {
@@ -51,6 +52,7 @@
     onRenameEntry,
     onDeleteEntry,
     onSwitchVault,
+    onRenameTag,
   }: Props = $props();
 
   let expandedPaths: Record<string, boolean> = $state({});
@@ -532,7 +534,7 @@
             <Button icon="file-plus" onclick={() => startNewEntry('note', '')}>{m.sidebar_write_first_note()}</Button>
           </div>
         {:else if settingsStore.notesNavigation === 'tags'}
-          <TagsLinksView {activeRelPath} {onSelectFile} />
+          <TagsLinksView {activeRelPath} {onSelectFile} {onRenameTag} />
         {:else}
           <button
             type="button"

@@ -1,5 +1,6 @@
 import { isolateHistory } from '@codemirror/commands';
 import type { TransactionSpec } from '@codemirror/state';
+import type { TextEdit } from './types';
 
 /**
  * Extract selection to a linked note. The flow keeps the source text safe:
@@ -110,6 +111,34 @@ export function extractionChange(
     userEvent: 'input.extract',
     annotations: isolateHistory.of('full'),
     scrollIntoView: true,
+  };
+}
+
+// Undo across both files ---------------------------------------------------------------
+
+/** What an extraction undo can do with the source's current text. */
+export type ExtractionUndoPlan =
+  | { kind: 'restore'; edit: TextEdit }
+  | { kind: 'absent' }
+  | { kind: 'ambiguous' };
+
+/**
+ * Locates the link the extraction left in the source's current text. One occurrence gives the
+ * edit that puts the original text back, touching only that span, so edits made since the
+ * extraction stay. No occurrence means the source is already back, for example after the user
+ * undid the replacement with `Ctrl+Z`. More than one is ambiguous and refuses the undo.
+ */
+export function planExtractionUndo(
+  sourceText: string,
+  link: string,
+  restoreText: string
+): ExtractionUndoPlan {
+  const first = sourceText.indexOf(link);
+  if (first < 0) return { kind: 'absent' };
+  if (sourceText.indexOf(link, first + link.length) >= 0) return { kind: 'ambiguous' };
+  return {
+    kind: 'restore',
+    edit: { from: first, to: first + link.length, expected: link, insert: restoreText },
   };
 }
 

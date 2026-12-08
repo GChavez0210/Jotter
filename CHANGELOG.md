@@ -4,6 +4,19 @@ All notable changes to Jotter are listed here, newest first. The format follows 
 
 ## [Unreleased]
 
+### Added
+
+- **Rename and merge tags.** A pencil action on every tag in the tags-and-links view opens a dialog that previews how many notes and tags a rename would rewrite, warns when the destination already exists (a merge), and applies the change as recoverable bulk edits: frontmatter lists and inline tags, including nested children (`a` → `x` turns `a/b` into `x/b`), matching case-insensitively and never touching headings, wikilink and URL anchors, escaped `#`, code, or HTML comments. A note that changed since the plan is skipped whole and reported; **Undo last tag rename** reverts every note at once; an interrupted rename is reported at the next launch. A disk apply of an edit at the start of a line after CRLF no longer skips silently.
+- **Configurable Markdown formatting.** The command palette's new **Format note** runs the rules you opt into over the open note, behind a line-diff preview, as one undo step. Seven starter rules: trailing whitespace (two-space hard breaks stay), consecutive blank lines, heading marker spacing, closed ATX headings, `*`/`+` bullets as `-`, list marker spacing, and quote marker spacing. YAML frontmatter, fenced and indented code, inline code, and HTML comments are masked while the rules run, so their content is never rewritten. Formatting is explicit only; automatic and vault-wide formatting are deferred.
+- **Undo the last extraction across both files.** The command palette's new **Undo last extraction** moves the note the extraction created to the trash — only while its text is still what Jotter wrote — and puts the original text back into the source without touching anything else. A source whose link is already gone, for example after the user undid the replacement with `Ctrl+Z`, only gets the note removed. The undo stops before writing when the new note changed since creation, when the link appears more than once in the source, or when the source cannot be updated, and an interrupted undo is reported at the next launch.
+
+### Fixed
+
+- Bulk edits carry the vault generation through IPC and stop after a vault switch. Opening, creating, or closing a vault clears link, tag, and extraction undo records.
+- Extraction undo saves the restored source before trashing its destination. The destination's content is checked under the vault write lock; failed saves retain recovery, and typing made during trash IPC stays in an editable tab.
+- Markdown formatting preserves indented code at the start of a note and literal private-use mask characters. Frontmatter detection uses the editor's property parser.
+- Tag renames follow descendants of nested parent tags and protect ATX and setext headings. Recovery records validate the required fields for each operation kind.
+
 ### Changed
 
 - **Quick capture cannot race an open note.** A capture entry for a note with an open tab now goes through that tab: the note on screen takes it in the editor, and a background tab takes it through autosave. Only notes with no open tab are appended on disk, so the watcher can no longer reassert a tab's text over a just-appended entry.

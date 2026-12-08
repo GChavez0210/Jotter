@@ -18,6 +18,7 @@ pub mod recovery;
 pub mod recycle;
 pub mod search;
 pub mod semantic;
+pub mod tag_rename;
 pub mod tasks;
 pub mod types;
 pub mod vault;

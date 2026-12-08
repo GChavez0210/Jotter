@@ -68,6 +68,30 @@ test('legacy summon behavior migrates once and partial settings fail safely', ()
   }
 });
 
+test('formatting rules opt in, persist, and ignore unknown or damaged values', () => {
+  const env = browser();
+  try {
+    const first = new SettingsStore();
+    first.initFromStorageAndSystem()();
+    assert.deepEqual(first.formatRules, []);
+    first.setFormatRule('list-marker', true);
+    first.setFormatRule('quote-space', true);
+    first.setFormatRule('list-marker', false);
+    const restarted = new SettingsStore();
+    restarted.initFromStorageAndSystem()();
+    assert.deepEqual(restarted.formatRules, ['quote-space']);
+    // Unknown ids are dropped; known ones stay, in run order.
+    env.storage.set('jotter.formatRules', JSON.stringify(['nope', 'heading-space', 'quote-space', 'quote-space']));
+    const third = new SettingsStore();
+    third.initFromStorageAndSystem()();
+    assert.deepEqual(third.formatRules, ['heading-space', 'quote-space']);
+    env.storage.set('jotter.formatRules', '{oops');
+    const fourth = new SettingsStore();
+    fourth.initFromStorageAndSystem()();
+    assert.deepEqual(fourth.formatRules, []);
+  } finally { env.restore(); }
+});
+
 test('opening the right panel reserves the sidebar that reappears after resizing', async () => {
   const env = browser();
   try {

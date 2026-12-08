@@ -37,6 +37,7 @@ const COMMANDS: &[&str] = &[
     "get_note_cards",
     "get_vault_health",
     "plan_link_updates",
+    "plan_tag_renames",
     "apply_link_edits",
     "take_pending_agent_rename",
     "pick_task_calendar_path",

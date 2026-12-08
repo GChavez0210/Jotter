@@ -12,3 +12,10 @@ export function captureEditorOperation(view: EditorView, generation: number) {
     },
   };
 }
+
+/** A whole note captured from the editor, with the handle that detects later edits. */
+export interface NoteTarget {
+  /** The note's full text at capture time. */
+  note: string;
+  operation: ReturnType<typeof captureEditorOperation>;
+}

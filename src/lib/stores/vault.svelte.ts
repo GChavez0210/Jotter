@@ -19,6 +19,7 @@ import {
   renameEntry,
   planLinkUpdates,
   applyLinkEdits,
+  planTagRenames,
   takePendingAgentRename,
   quickCaptureAppend,
   pastePlainFromClipboard,
@@ -40,6 +41,7 @@ import {
   linkTargetFor,
   hasLinkUnsafeChars,
   parsePendingExtraction,
+  planExtractionUndo,
   splitPadding,
 } from '../extractNote';
 import { applyToOpenNote, hasOpenNoteEditor, reverseEdits } from '../linkUpdates';
@@ -105,6 +107,20 @@ interface ChangedNote {
   content: string | null;
 }
 
+/** The last successful extraction, for the undo that removes the note and restores the source. */
+interface LastExtraction {
+  /** The new note's path. */
+  dest: string;
+  /** The note the text came from. */
+  source: string;
+  /** The link that replaced the selection in the source. */
+  link: string;
+  /** The selection text that goes back into the source. */
+  restoreText: string;
+  /** The new note's text as Jotter wrote it, for the unchanged check. */
+  createdContent: string;
+}
+
 class VaultStore {
   recoveryReports = $state<string[]>([]);
   /** The question shown before a rename that would break links. */
@@ -115,6 +131,11 @@ class VaultStore {
   } | null>(null);
   /** The last link update, kept so it can be undone. */
   lastLinkUpdate = $state<ChangedNote[] | null>(null);
+  /** The last tag rename, kept so it can be undone. */
+  lastTagRename = $state<ChangedNote[] | null>(null);
+  /** The last successful extraction, kept so both files can be undone at once. */
+  lastExtraction = $state<LastExtraction | null>(null);
+  private extractionUndoInFlight = false;
 
   vaultSnapshot = $state<VaultSnapshot | null>(null);
   vaultGeneration = $state<number>();
@@ -248,6 +269,10 @@ class VaultStore {
       invalidateImagePreviews(snap.rootPath);
       this.vaultSnapshot = snap;
       this.vaultGeneration = snap.generation;
+      // An extraction record from the previous vault must not undo against this one's files.
+      this.lastExtraction = null;
+      this.lastTagRename = null;
+      this.lastLinkUpdate = null;
       this.bumpIndexVersion();
       tabsStore.scratchpadMode = false;
       tabsStore.resetTabs(snap.generation);
@@ -289,6 +314,9 @@ class VaultStore {
       invalidateImagePreviews(snap.rootPath);
       this.vaultSnapshot = snap;
       this.vaultGeneration = snap.generation;
+      this.lastExtraction = null;
+      this.lastTagRename = null;
+      this.lastLinkUpdate = null;
       this.bumpIndexVersion();
       tabsStore.scratchpadMode = false;
       tabsStore.resetTabs(snap.generation);
@@ -326,6 +354,9 @@ class VaultStore {
       invalidateImagePreviews('');
       this.vaultSnapshot = null;
       this.vaultGeneration = undefined;
+      this.lastExtraction = null;
+      this.lastTagRename = null;
+      this.lastLinkUpdate = null;
       this.pinnedPaths = [];
       this.bumpIndexVersion();
       tabsStore.scratchpadMode = false;
@@ -495,6 +526,7 @@ class VaultStore {
 
   async renameEntryInVault(oldRelPath: string, newRelPath: string, action: 'rename' | 'move' = 'rename'): Promise<boolean> {
     const root = this.vaultSnapshot?.rootPath;
+    const generation = this.vaultGeneration;
     if (!(await tabsStore.flushAllAutosaves())) return false;
     if (!root || this.vaultSnapshot?.rootPath !== root) return false;
     let plan: LinkUpdatePlan | null = null;
@@ -526,7 +558,8 @@ class VaultStore {
       clipboardStore.setStatus(
         (action === 'move' ? m.status_moved : m.status_renamed)({ from: res.oldRelPath, to: res.newRelPath })
       );
-      if (plan) await this.updateLinks(plan);
+      if (!this.isVaultCurrent(generation)) return false;
+      if (plan) await this.updateLinks(plan, generation);
       completed = true;
       return true;
     } catch (err) {
@@ -559,6 +592,10 @@ class VaultStore {
     prompt?.resolve(choice);
   }
 
+  private isVaultCurrent(generation: number | undefined): boolean {
+    return this.vaultGeneration === generation && !tabsStore.vaultTransition;
+  }
+
   /**
    * Applies edits to each note. The note on screen changes in one editor step, so Ctrl+Z undoes
    * it. Disk edits, including background tabs, refuse a note whole when it changed since the
@@ -566,11 +603,13 @@ class VaultStore {
    * `lastLinkUpdate` keeps the resulting text as the disk baseline for undo.
    */
   private async applyEdits(
-    notes: { path: string; edits: TextEdit[]; content: string | null }[]
+    notes: { path: string; edits: TextEdit[]; content: string | null }[],
+    generation = this.vaultGeneration
   ): Promise<{ changed: ChangedNote[]; skipped: number }> {
     const changed: ChangedNote[] = [];
     let skipped = 0;
     for (const note of notes) {
+      if (!this.isVaultCurrent(generation)) break;
       if (applyToOpenNote(note.path, note.edits)) {
         const after = tabsStore.openTabs.find((t) => sameNotePath(t.relPath, note.path))?.content ?? null;
         changed.push({ path: note.path, reverse: reverseEdits(note.edits), content: after });
@@ -587,18 +626,21 @@ class VaultStore {
           skipped += note.edits.length;
           continue;
         }
+        if (!this.isVaultCurrent(generation)) break;
         // Tab reads cannot publish an old copy while this disk mutation is in flight.
         const result = await tabsStore.withNoteAccess(note.path, async () => {
+          if (!this.isVaultCurrent(generation)) throw new Error(m.capture_unsaved());
           if (hasOpenNoteEditor(note.path)) return null;
           const tab = tabsStore.openTabs.find((tab) => sameNotePath(tab.relPath, note.path));
           if (tab && (tab.dirty || (note.content != null && editorText(tab.content) !== editorText(note.content)))) {
             return { applied: 0, skipped: note.edits.length, reverse: [], updated: null };
           }
-          return applyLinkEdits(note.path, note.edits, note.content);
+          return applyLinkEdits(note.path, note.edits, note.content, generation);
         });
+        if (!this.isVaultCurrent(generation)) break;
         if (!result) {
           // A pane mounted while this operation waited. Its editor is now authoritative.
-          const retried = await this.applyEdits([note]);
+          const retried = await this.applyEdits([note], generation);
           changed.push(...retried.changed);
           skipped += retried.skipped;
         } else {
@@ -626,12 +668,13 @@ class VaultStore {
         skipped += note.edits.length;
       }
     }
-    this.bumpIndexVersion();
+    if (this.isVaultCurrent(generation)) this.bumpIndexVersion();
     return { changed, skipped };
   }
 
-  private async updateLinks(plan: LinkUpdatePlan) {
-    const { changed, skipped } = await this.applyEdits(plan.notes);
+  private async updateLinks(plan: LinkUpdatePlan, generation = this.vaultGeneration) {
+    const { changed, skipped } = await this.applyEdits(plan.notes, generation);
+    if (!this.isVaultCurrent(generation)) return;
     this.lastLinkUpdate = changed.length > 0 ? changed : null;
     const done = m.link_update_done({ count: changed.length });
     clipboardStore.setStatus(skipped > 0 ? `${done} ${m.link_update_skipped({ count: skipped })}` : done);
@@ -694,6 +737,7 @@ class VaultStore {
     backLink: boolean;
     apply: (linkText: string) => boolean;
   }): Promise<{ path: string; replaced: boolean }> {
+    const generation = this.vaultGeneration;
     const dest = `${args.folder ? `${args.folder}/` : ''}${args.name}.md`;
     if (hasLinkUnsafeChars(dest)) throw new Error(m.extract_path_link_chars({ path: dest }));
     const backTarget = args.backLink
@@ -721,7 +765,9 @@ class VaultStore {
     try {
       // The record has to reach the disk before the note does.
       await appStorage.flush();
-      const [snapshot, written] = await createNote(dest, content, this.vaultGeneration);
+      if (!this.isVaultCurrent(generation)) throw new Error(m.capture_unsaved());
+      const [snapshot, written] = await createNote(dest, content, generation);
+      if (!this.isVaultCurrent(generation)) throw new Error(m.capture_unsaved());
       this.vaultSnapshot = snapshot;
       this.bumpIndexVersion();
       if (written.content.replace(/\r\n/g, '\n') !== content) {
@@ -729,6 +775,17 @@ class VaultStore {
       }
       const link = linkTargetFor(dest, (t) => this.resolveWikiTarget(t, args.sourceRel));
       const replaced = args.apply(`[[${link}]]`);
+      // The record keeps what the undo needs: what to remove, what to put back, and the new
+      // note's text for the unchanged check.
+      if (replaced) {
+        this.lastExtraction = {
+          dest,
+          source: args.sourceRel,
+          link: `[[${link}]]`,
+          restoreText: splitPadding(args.text).core,
+          createdContent: content,
+        };
+      }
       return { path: dest, replaced };
     } finally {
       removePendingOp('extract');
@@ -754,6 +811,15 @@ class VaultStore {
       switch (pending.kind) {
         case 'extract':
           report = m.extract_interrupted({ dest: pending.dest, source: pending.source });
+          break;
+        case 'extractUndo':
+          report = m.recovery_extract_undo({ dest: pending.dest, source: pending.source });
+          break;
+        case 'tagRename':
+          report = m.recovery_tag_rename({ from: pending.from, to: pending.to });
+          break;
+        case 'tagUndo':
+          report = m.recovery_tag_undo({ count: pending.count });
           break;
         case 'linkUpdate':
           report = m.recovery_link_update({ from: pending.from, to: pending.to });
@@ -842,17 +908,204 @@ class VaultStore {
   async undoLinkUpdate() {
     const last = this.lastLinkUpdate;
     if (!last) return;
+    const generation = this.vaultGeneration;
     this.lastLinkUpdate = null;
     recordPendingOp({ kind: 'linkUndo', count: last.length });
     try {
       await appStorage.flush();
+      if (!this.isVaultCurrent(generation)) return;
       const { changed, skipped } = await this.applyEdits(
-        last.map((note) => ({ path: note.path, edits: note.reverse, content: note.content }))
+        last.map((note) => ({ path: note.path, edits: note.reverse, content: note.content })), generation
       );
+      if (!this.isVaultCurrent(generation)) return;
       const done = m.link_update_undone({ count: changed.length });
       clipboardStore.setStatus(skipped > 0 ? `${done} ${m.link_update_skipped({ count: skipped })}` : done);
     } finally {
       removePendingOp('linkUndo');
+    }
+  }
+
+  /**
+   * How many notes and tag occurrences renaming `from` would rewrite. The plan does not depend
+   * on the destination, so the dialog can preview before the user picks one.
+   */
+  async previewTagRename(from: string, to: string): Promise<{ noteCount: number; editCount: number }> {
+    const plan = await planTagRenames(from, to);
+    return { noteCount: plan.notes.length, editCount: plan.linkCount };
+  }
+
+  /**
+   * Renames or merges a tag across the vault. A fresh plan is built at apply time, and the
+   * same revision-checked path the link rewrites use applies it: a note that changed since the
+   * plan is skipped whole, and each applied note's reverse edits are kept so the rename can be
+   * undone at once. A recovery record survives a crash until the rename finishes.
+   */
+  async renameTag(from: string, to: string): Promise<{ changed: number; skipped: number }> {
+    const generation = this.vaultGeneration;
+    const plan = await planTagRenames(from, to);
+    if (!this.isVaultCurrent(generation)) return { changed: 0, skipped: plan.linkCount };
+    if (plan.linkCount === 0) {
+      clipboardStore.setStatus(m.tag_rename_unused({ tag: from }));
+      return { changed: 0, skipped: 0 };
+    }
+    recordPendingOp({ kind: 'tagRename', from, to });
+    try {
+      await appStorage.flush();
+      if (!this.isVaultCurrent(generation)) return { changed: 0, skipped: plan.linkCount };
+      const { changed, skipped } = await this.applyEdits(plan.notes, generation);
+      if (!this.isVaultCurrent(generation)) return { changed: 0, skipped: plan.linkCount };
+      if (changed.length > 0) this.lastTagRename = changed;
+      const done = m.tag_rename_done({ from, to, count: changed.length });
+      clipboardStore.setStatus(
+        skipped > 0 ? `${done} ${m.tag_rename_skipped({ count: skipped })}` : done
+      );
+      return { changed: changed.length, skipped };
+    } finally {
+      removePendingOp('tagRename');
+    }
+  }
+
+  /** Puts the tags changed by the last rename back as they were. */
+  async undoTagRename() {
+    const last = this.lastTagRename;
+    if (!last) return;
+    const generation = this.vaultGeneration;
+    this.lastTagRename = null;
+    recordPendingOp({ kind: 'tagUndo', count: last.length });
+    try {
+      await appStorage.flush();
+      if (!this.isVaultCurrent(generation)) return;
+      const { changed, skipped } = await this.applyEdits(
+        last.map((note) => ({ path: note.path, edits: note.reverse, content: note.content })), generation
+      );
+      if (!this.isVaultCurrent(generation)) return;
+      const done = m.tag_rename_undone({ count: changed.length });
+      clipboardStore.setStatus(
+        skipped > 0 ? `${done} ${m.tag_rename_skipped({ count: skipped })}` : done
+      );
+    } finally {
+      removePendingOp('tagUndo');
+    }
+  }
+
+  /**
+   * The note's current text: the open tab's buffer, or the disk copy when no tab holds it.
+   * Returns null when the note cannot be read.
+   */
+  private async noteText(relPath: string): Promise<string | null> {
+    const tab = tabsStore.openTabs.find((t) => sameNotePath(t.relPath, relPath));
+    if (tab) return tab.content;
+    try {
+      return (await readNote(relPath)).content;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Undoes the last extraction across both files. The new note goes to the trash — only while
+   * its text is still what Jotter wrote — and the source gets its original text back without
+   * touching anything else. A source whose link is already gone, for example after the user
+   * undid the replacement with `Ctrl+Z`, only gets the note removed. Any surprise stops the
+   * undo before it writes, so the extraction stays recoverable by hand.
+   */
+  async undoLastExtraction() {
+    if (this.extractionUndoInFlight) return;
+    this.extractionUndoInFlight = true;
+    try {
+      await this.undoExtraction();
+    } finally {
+      this.extractionUndoInFlight = false;
+    }
+  }
+
+  private async undoExtraction() {
+    const last = this.lastExtraction;
+    if (!last || !this.vaultSnapshot) return;
+    const generation = this.vaultGeneration;
+    const isCurrent = () => this.isVaultCurrent(generation) && this.lastExtraction === last;
+    if (!(await tabsStore.flushAllAutosaves())) {
+      clipboardStore.setStatus(m.extract_undo_save_failed());
+      return;
+    }
+    if (!isCurrent()) return;
+
+    // The new note must be exactly as Jotter wrote it, or the undo stops before any write.
+    const destText = await this.noteText(last.dest);
+    if (!isCurrent()) return;
+    if (destText === null || editorText(destText) !== editorText(last.createdContent)) {
+      clipboardStore.setStatus(m.extract_undo_note_changed({ path: last.dest }));
+      return;
+    }
+    const destExists = this.allFiles.some((f) => sameNotePath(f.relPath, last.dest));
+
+    // The restore is planned against the text the user has now, so later edits stay in place.
+    const sourceText = await this.noteText(last.source);
+    if (!isCurrent()) return;
+    if (sourceText === null) {
+      clipboardStore.setStatus(m.extract_undo_source_gone({ path: last.source }));
+      return;
+    }
+    const plan = planExtractionUndo(editorText(sourceText), last.link, last.restoreText);
+    if (plan.kind === 'ambiguous') {
+      clipboardStore.setStatus(m.extract_undo_ambiguous({ source: last.source, dest: last.dest }));
+      return;
+    }
+
+    // The record has to reach the disk before either file changes.
+    recordPendingOp({ kind: 'extractUndo', source: last.source, dest: last.dest });
+    let keepRecovery = false;
+    try {
+      await appStorage.flush();
+      if (!isCurrent()) return;
+      let restored = false;
+      if (plan.kind === 'restore') {
+        // A disk copy keeps its raw text as the whole-note baseline; a tab's buffer is already
+        // normalized, so the exact-span check does the refusing.
+        const fromTab = tabsStore.openTabs.some((t) => sameNotePath(t.relPath, last.source));
+        // A CRLF disk file gets its line endings back in the restored text.
+        const insert =
+          fromTab || !/\r\n/.test(sourceText)
+            ? plan.edit.insert
+            : plan.edit.insert.replace(/\r?\n/g, '\r\n');
+        const { changed, skipped } = await this.applyEdits([
+          { path: last.source, edits: [{ ...plan.edit, insert }], content: fromTab ? null : sourceText },
+        ], generation);
+        keepRecovery = changed.length > 0;
+        if (!isCurrent()) return;
+        restored = changed.length > 0 && skipped === 0;
+        if (!restored) {
+          clipboardStore.setStatus(m.extract_undo_apply_failed({ path: last.source }));
+          return;
+        }
+        // An editor dispatch only changes memory. Keep recovery until its restore reaches disk.
+        keepRecovery = true;
+        if (!(await tabsStore.flushAutosaveFor(last.source))) {
+          clipboardStore.setStatus(m.extract_undo_save_failed());
+          return;
+        }
+        keepRecovery = false;
+        if (!isCurrent()) return;
+      }
+      if (!destExists) {
+        this.lastExtraction = null;
+        clipboardStore.setStatus(
+          restored
+            ? m.extract_undo_note_absent({ dest: last.dest, source: last.source })
+            : m.extract_undo_nothing({ dest: last.dest, source: last.source })
+        );
+        return;
+      }
+      const trashed = await this.trashEntry(last.dest, last.createdContent, generation);
+      if (!isCurrent()) return;
+      if (trashed) {
+        this.lastExtraction = null;
+        clipboardStore.setStatus(
+          m.extract_undo_done({ dest: last.dest, source: last.source, trash: trashName() })
+        );
+      }
+    } finally {
+      if (!keepRecovery) removePendingOp('extractUndo');
     }
   }
 
@@ -869,20 +1122,57 @@ class VaultStore {
     }
   }
 
-  async deleteEntryInVault(relPath: string) {
-    if (!(await tabsStore.flushAllAutosaves())) return;
+  /**
+   * Moves a note or folder to the trash, drops its tabs, and reports failure. Returns false
+   * when the trash write failed, so callers can keep the state they had.
+   */
+  private async trashEntry(relPath: string, expectedContent?: string, generation = this.vaultGeneration): Promise<boolean> {
     try {
-      this.vaultSnapshot = await deleteEntry(relPath);
+      const snapshot = await tabsStore.withNoteAccess(relPath, () => {
+        if (!this.isVaultCurrent(generation)) throw new Error(m.capture_unsaved());
+        const tab = tabsStore.openTabs.find((tab) => sameNotePath(tab.relPath, relPath));
+        if (expectedContent !== undefined && tab && editorText(tab.content) !== editorText(expectedContent)) {
+          throw new Error(m.extract_undo_note_changed({ path: relPath }));
+        }
+        return deleteEntry(relPath, generation, expectedContent);
+      });
+      if (!this.isVaultCurrent(generation)) return false;
+      this.vaultSnapshot = snapshot;
       this.deletedVersion++;
       invalidateImagePreviews();
       this.bumpIndexVersion();
-      tabsStore.removeTabsUnderPath(relPath);
+      const tab = tabsStore.openTabs.find((tab) => sameNotePath(tab.relPath, relPath));
+      const typedDuringDelete = expectedContent !== undefined && tab && editorText(tab.content) !== editorText(expectedContent);
+      if (typedDuringDelete) {
+        // The trash holds the unchanged disk copy. Preserve and save typing made during IPC.
+        tabsStore.openTabs = tabsStore.openTabs.map((tab) => sameNotePath(tab.relPath, relPath)
+          ? { ...tab, diskCopyMissing: true, dirty: true, locallyEdited: true }
+          : tab);
+        tabsStore.scheduleAutosave(relPath);
+      } else {
+        tabsStore.removeTabsUnderPath(relPath);
+      }
       await this.refreshPins();
-      clipboardStore.setStatus(m.status_moved_to_trash({ path: relPath, trash: trashName() }));
+      if (!this.isVaultCurrent(generation)) return false;
+      if (typedDuringDelete) {
+        clipboardStore.setStatus(m.extract_undo_note_changed({ path: relPath }));
+        return false;
+      }
+      return true;
     } catch (err) {
       clipboardStore.setStatus(
         m.status_delete_failed({ error: err instanceof Error ? err.message : String(err) })
       );
+      return false;
+    }
+  }
+
+  async deleteEntryInVault(relPath: string) {
+    const generation = this.vaultGeneration;
+    if (!(await tabsStore.flushAllAutosaves())) return;
+    if (!this.isVaultCurrent(generation)) return;
+    if (await this.trashEntry(relPath, undefined, generation)) {
+      clipboardStore.setStatus(m.status_moved_to_trash({ path: relPath, trash: trashName() }));
     }
   }
 

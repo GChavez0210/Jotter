@@ -52,7 +52,7 @@
     VaultNode,
   } from './types';
   import { createWikiLinkAutocompleteExtension } from './wikiLinkAutocomplete';
-  import { captureEditorOperation } from './editorOperations';
+  import { captureEditorOperation, type NoteTarget } from './editorOperations';
   import { acceptInlineCalculation, createCalcExtension } from './calcPreview';
   import { positionAfterFrontmatter } from './frontmatterPreview';
   import { createOutlinerExtension, outlinerKeymap } from './outliner';
@@ -1167,6 +1167,29 @@
     if (!view || !target.operation.isCurrent(view, editorGeneration)) return false;
     view.dispatch(extractionChange(target, link));
     view.focus();
+    return true;
+  }
+
+  /** The whole note text, with a handle that detects edits made while a dialog is open. */
+  export function captureNoteForFormatting(): NoteTarget | null {
+    if (!view) return null;
+    return {
+      note: view.state.doc.toString(),
+      operation: captureEditorOperation(view, editorGeneration),
+    };
+  }
+
+  /**
+   * Replaces the note's text with the formatted text as one undo step. Returns false, and
+   * changes nothing, when the note changed since the text was captured.
+   */
+  export function applyFormattedNote(target: NoteTarget, text: string): boolean {
+    if (!view || !target.operation.isCurrent(view, editorGeneration)) return false;
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: text },
+      userEvent: 'input.format',
+      annotations: isolateHistory.of('full'),
+    });
     return true;
   }
 

@@ -238,6 +238,33 @@
     activeEditor?.executeMarkdownCommand(cmd);
   }
 
+  /** The note text and apply handle behind the Format dialog, captured when the command ran. */
+  let formatRequest = $state<{
+    note: string;
+    apply: (formatted: string) => boolean;
+  } | null>(null);
+
+  /** Opens the Format dialog for the active note, with the editor's current text. */
+  function startFormatNote() {
+    const editor = activeEditor;
+    const target = editor?.captureNoteForFormatting();
+    if (!editor || !target) {
+      clipboardStore.setStatus(m.format_no_note());
+      return;
+    }
+    formatRequest = {
+      note: target.note,
+      apply: (formatted) => editor.applyFormattedNote(target, formatted),
+    };
+  }
+
+  /** The tag and vault tag list behind the tag rename dialog, captured when the command ran. */
+  let tagRenameRequest = $state<{ tag: string; tags: string[] } | null>(null);
+
+  function startTagRename(tag: string, tags: string[]) {
+    tagRenameRequest = { tag, tags };
+  }
+
   /** The text and note behind the Extract dialog, captured when the command ran. */
   let extractRequest = $state<{
     text: string;
@@ -788,6 +815,7 @@
         void vaultStore.renameEntryInVault(oldRel, newRel)}
       onDeleteEntry={(rel) => void vaultStore.deleteEntryInVault(rel)}
       onSwitchVault={() => void vaultStore.switchVault()}
+      onRenameTag={startTagRename}
     />
   {/if}
 
@@ -1086,6 +1114,40 @@
     {/await}
   {/if}
 
+  {#if formatRequest}
+    {#await import('./lib/FormatDialog.svelte') then { default: FormatDialog }}
+      <FormatDialog
+        note={formatRequest.note}
+        apply={formatRequest.apply}
+        onClose={() => {
+          formatRequest = null;
+          activeEditor?.focusEditor();
+        }}
+      />
+    {:catch}
+      <Dialog label={m.lazy_load_failed()} onClose={() => { formatRequest = null; activeEditor?.focusEditor(); }}>
+        <LazyLoadError onClose={() => { formatRequest = null; activeEditor?.focusEditor(); }} />
+      </Dialog>
+    {/await}
+  {/if}
+
+  {#if tagRenameRequest}
+    {#await import('./lib/TagRenameDialog.svelte') then { default: TagRenameDialog }}
+      <TagRenameDialog
+        tag={tagRenameRequest.tag}
+        tags={tagRenameRequest.tags}
+        onClose={() => {
+          tagRenameRequest = null;
+          activeEditor?.focusEditor();
+        }}
+      />
+    {:catch}
+      <Dialog label={m.lazy_load_failed()} onClose={() => { tagRenameRequest = null; activeEditor?.focusEditor(); }}>
+        <LazyLoadError onClose={() => { tagRenameRequest = null; activeEditor?.focusEditor(); }} />
+      </Dialog>
+    {/await}
+  {/if}
+
   {#if settingsStore.showTemplatePicker}
     {#await import('./lib/TemplatePicker.svelte') then { default: TemplatePicker }}
       <TemplatePicker
@@ -1121,6 +1183,7 @@
       <CommandPalette
         onFormat={handleFormatCommand}
         onExtractSelection={startExtractSelection}
+        onFormatNote={startFormatNote}
         onCopyTrigger={() => activeEditor?.triggerCopyFromToolbar()}
         onPastePlainTrigger={() => activeEditor?.triggerPastePlainFromToolbar()}
         onRefreshInspector={() => void refreshInspectorPreview()}
