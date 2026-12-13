@@ -32,7 +32,7 @@
     "pele": "^1.6.0"
   },
   "devDependencies": {
-    "@inlang/paraglide-js": "2.25.0",
+    "@inlang/paraglide-js": "3.5.1",
     "@playwright/test": "^1.65.1",
     "@sveltejs/vite-plugin-svelte": "^5.0.0",
     "@tauri-apps/cli": "^2.12.6",
