@@ -4,6 +4,8 @@
 //! schedule come from the frontend, per vault. When the last backup ran lives in the app data
 //! folder, so restarting Jotter does not start an extra backup.
 
+pub mod receiver;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
