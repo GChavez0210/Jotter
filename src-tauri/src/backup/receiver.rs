@@ -1333,7 +1333,11 @@ mod tests {
         let pairing = authority();
         let bound = binding(dest.path());
         let authorization = pair(&pairing, bound);
-        let target = dest.path().join(zip_name(&bound, ID));
+        let target = dest
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(zip_name(&bound, ID));
         let upload = upload(&authorization, ID, &manifest);
         let steps = Cell::new(0);
         std::thread::scope(|scope| {
