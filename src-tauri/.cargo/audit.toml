@@ -1,0 +1,12 @@
+# zbus 4.4.0 and zvariant 4.2.0 have no patched 4.x release. They are only listed in Cargo.lock:
+# keyring 3 names them through an optional feature that Jotter does not enable, so no target
+# builds them. The copies Jotter does build are zbus 5.19.2 and zvariant 5.15.2, both patched.
+#
+# These entries match by advisory, not by version. Remove them when keyring 3 is replaced, and
+# never lower zbus below 5.19.2 or zvariant below 5.15.2 while they are here.
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0724",
+    "RUSTSEC-2026-0740",
+    "RUSTSEC-2026-0741",
+]
