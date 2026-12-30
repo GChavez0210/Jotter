@@ -2498,6 +2498,7 @@ dependencies = [
  "dirs",
  "jotter-core",
  "keyring",
+ "libc",
  "minisign-verify",
  "notify",
  "png 0.18.1",
