@@ -1,6 +1,11 @@
 //! Local receipt of a mobile backup. The receiver consumes a trusted expected manifest
-//! supplied by its caller and does not open the archive's paths on disk.
+//! supplied by its caller and does not open the archive's paths on disk. Every receipt needs a
+//! current pairing authorization.
 
+use super::pairing::{
+    Authorization, BindingStore, DesktopId, DestinationId, NotebookId, Pairing, PairingError,
+    PhoneId,
+};
 use caseless::Caseless;
 use jotter_core::vault::{is_link_metadata, validate_entry_name};
 use sha2::{Digest, Sha256};
@@ -8,6 +13,7 @@ use std::collections::{hash_map::Entry, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use unicode_normalization::UnicodeNormalization;
 
 // The entry and uncompressed limits match the mobile importer. The archive budget also
@@ -44,17 +50,72 @@ pub struct Receipt {
     pub uncompressed_bytes: u64,
 }
 
+/// One upload. The identities and notebook come from the authenticated session that carries it,
+/// not from the authorization, so an authorization cannot be used by another session's peer.
+pub struct Upload<'a> {
+    pub authorization: &'a Authorization,
+    pub phone: PhoneId,
+    pub desktop: DesktopId,
+    pub notebook: NotebookId,
+    /// 32 lowercase hexadecimal digits, unique within one phone and notebook.
+    pub transfer_id: &'a str,
+    pub manifest: &'a TransferManifest,
+}
+
+/// Points where a revocation can compete with a receipt. Tests act on them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The ZIP is staged and checked. The pairing lock is free.
+    Staged,
+    /// Authorization is confirmed for publication. The pairing lock is held.
+    Permitted,
+    /// The ZIP is published. The pairing lock is still held.
+    Published,
+    /// An existing ZIP was compared for a replay. The pairing lock is free.
+    Compared,
+}
+
 /// Receive a ZIP into an existing receiver-owned directory. The caller supplies every active
 /// vault root and keeps the destination and vault selection fixed during receipt. Keep the
 /// destination private to this app, and authenticate the expected manifest before using a
-/// network transport. Transfer IDs are 32 lowercase hexadecimal digits.
-pub fn receive_backup(
+/// network transport.
+///
+/// `pairing` is the one shared authority that issued the authorization. Its lock is held only
+/// for short checks and for the publication itself, never while reading or hashing, so a slow
+/// upload cannot delay a revocation. A revocation that takes the lock first prevents the
+/// publication. One that takes it later leaves the finished ZIP in place.
+pub fn receive_backup<S: BindingStore>(
+    pairing: &Mutex<Pairing<S>>,
     destination: &Path,
     active_vaults: &[PathBuf],
-    transfer_id: &str,
-    manifest: &TransferManifest,
+    upload: &Upload<'_>,
     source: impl Read,
 ) -> Result<Receipt, String> {
+    receive(pairing, destination, active_vaults, upload, source, |_| {})
+}
+
+fn receive<S: BindingStore>(
+    pairing: &Mutex<Pairing<S>>,
+    destination: &Path,
+    active_vaults: &[PathBuf],
+    upload: &Upload<'_>,
+    source: impl Read,
+    step: impl Fn(Step),
+) -> Result<Receipt, String> {
+    let Upload {
+        authorization,
+        transfer_id,
+        manifest,
+        ..
+    } = *upload;
+    // Settle who is asking before any answer can depend on the folder or its contents.
+    let binding = authorization.binding();
+    if (upload.phone, upload.desktop, upload.notebook)
+        != (binding.phone, binding.desktop, binding.notebook)
+    {
+        return Err(refused());
+    }
+    drop(lock_current(pairing, authorization)?);
     if transfer_id.len() != 32
         || !transfer_id
             .bytes()
@@ -63,8 +124,11 @@ pub fn receive_backup(
         return Err("Invalid backup transfer ID.".into());
     }
     let destination = checked_destination(destination, active_vaults)?;
+    if DestinationId::for_folder(&destination) != binding.destination {
+        return Err(refused());
+    }
     let (expected, uncompressed_bytes) = check_manifest(manifest)?;
-    let target = destination.join(format!("phone-{transfer_id}.zip"));
+    let target = destination.join(format!("phone-{}-{transfer_id}.zip", binding.owner_tag()));
     let mut part = tempfile::Builder::new()
         .prefix(".receive-")
         .suffix(".part")
@@ -79,20 +143,32 @@ pub fn receive_backup(
     check_zip(file, expected)?;
     file.sync_all()
         .map_err(|_| "Cannot make the staged backup durable.")?;
+    step(Step::Staged);
 
-    match part.persist_noclobber(&target) {
-        Ok(_) => {}
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-            // The published ZIP itself is the durable receipt record. A crash after publish
-            // requires no sidecar repair. Never replace a prior ZIP, even on simultaneous retries.
-            verify_replay(&target, manifest)?;
+    let published = {
+        let _current = lock_current(pairing, authorization)?;
+        step(Step::Permitted);
+        match part.persist_noclobber(&target) {
+            Ok(_) => {
+                step(Step::Published);
+                true
+            }
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(_) => return Err("Cannot publish the staged backup.".into()),
         }
-        Err(_) => return Err("Cannot publish the staged backup.".into()),
+    };
+    if published {
+        sync_directory(&destination)?;
+    } else {
+        // The published ZIP itself is the durable receipt record. A crash after publish
+        // requires no sidecar repair. Never replace a prior ZIP, even on simultaneous retries.
+        let replay = verify_replay(&target, manifest).and_then(|()| sync_directory(&destination));
+        step(Step::Compared);
+        // Hashing the prior ZIP took time without the lock. Say nothing about it, not even
+        // that the ID conflicts, unless the phone is still paired.
+        drop(lock_current(pairing, authorization)?);
+        replay?;
     }
-    #[cfg(unix)]
-    File::open(&destination)
-        .and_then(|folder| folder.sync_all())
-        .map_err(|_| "Cannot make the backup directory durable.")?;
     Ok(Receipt {
         transfer_id: transfer_id.into(),
         path: target,
@@ -100,6 +176,32 @@ pub fn receive_backup(
         files: manifest.files.len(),
         uncompressed_bytes,
     })
+}
+
+/// The same answer for every refusal, so a peer cannot tell the reasons apart.
+fn refused() -> String {
+    PairingError::Refused.to_string()
+}
+
+/// Lock the authority and keep it locked while the authorization must stay valid. A panic while
+/// it was locked may have left a revocation half done, so that also refuses.
+fn lock_current<'a, S: BindingStore>(
+    pairing: &'a Mutex<Pairing<S>>,
+    authorization: &Authorization,
+) -> Result<MutexGuard<'a, Pairing<S>>, String> {
+    let pairing = pairing.lock().map_err(|_| refused())?;
+    if !pairing.is_current(authorization) {
+        return Err(refused());
+    }
+    Ok(pairing)
+}
+
+fn sync_directory(_folder: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    File::open(_folder)
+        .and_then(|folder| folder.sync_all())
+        .map_err(|_| "Cannot make the backup directory durable.")?;
+    Ok(())
 }
 
 fn checked_destination(destination: &Path, active_vaults: &[PathBuf]) -> Result<PathBuf, String> {
@@ -385,9 +487,160 @@ fn check_zip(file: &mut File, mut expected: HashMap<&str, &ManifestFile>) -> Res
 
 #[cfg(test)]
 mod tests {
+    use super::super::pairing::{Binding, SessionId, Side, StoreError, Token};
     use super::*;
+    use std::cell::Cell;
     use std::io::{Cursor, Write};
+    use std::sync::{mpsc, TryLockError};
+    use std::time::Duration;
     use zip::write::{FullFileOptions, SimpleFileOptions};
+
+    #[derive(Default)]
+    struct MemoryStore {
+        records: HashMap<PhoneId, Binding>,
+        fail_remove: bool,
+    }
+
+    impl BindingStore for MemoryStore {
+        fn check_available(&self) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn find(&self, phone: PhoneId) -> Result<Option<Binding>, StoreError> {
+            Ok(self.records.get(&phone).copied())
+        }
+        fn save(&mut self, binding: Binding) -> Result<(), StoreError> {
+            self.records.insert(binding.phone, binding);
+            Ok(())
+        }
+        fn remove(&mut self, phone: PhoneId) -> Result<(), StoreError> {
+            if self.fail_remove {
+                return Err(StoreError);
+            }
+            self.records.remove(&phone);
+            Ok(())
+        }
+    }
+
+    type Authority = Mutex<Pairing<MemoryStore>>;
+
+    fn binding(folder: &Path) -> Binding {
+        Binding {
+            phone: PhoneId::new([1; 32]),
+            desktop: DesktopId::new([2; 32]),
+            notebook: NotebookId::new([3; 32]),
+            // A missing folder has no canonical path. The receiver refuses it by itself.
+            destination: DestinationId::for_folder(
+                &folder.canonicalize().unwrap_or_else(|_| folder.into()),
+            ),
+        }
+    }
+
+    fn authority() -> Authority {
+        Mutex::new(Pairing::new(MemoryStore::default()))
+    }
+
+    /// Pair through the real invitation and both confirmations.
+    fn pair(pairing: &Authority, binding: Binding) -> Authorization {
+        let mut pairing = pairing.lock().unwrap();
+        let (token, now) = (Token::from_secret(b"secret"), Duration::ZERO);
+        pairing
+            .invite(token, binding.desktop, binding.destination, now)
+            .unwrap();
+        let session = SessionId::new([4; 32]);
+        let claim = pairing
+            .claim(
+                token,
+                session,
+                binding.desktop,
+                binding.phone,
+                binding.notebook,
+                now,
+            )
+            .unwrap();
+        pairing.confirm(Side::Phone, &claim, now).unwrap();
+        pairing.confirm(Side::Desktop, &claim, now).unwrap();
+        pairing.authorize(binding).unwrap()
+    }
+
+    fn upload<'a>(
+        authorization: &'a Authorization,
+        transfer_id: &'a str,
+        manifest: &'a TransferManifest,
+    ) -> Upload<'a> {
+        let binding = *authorization.binding();
+        Upload {
+            authorization,
+            phone: binding.phone,
+            desktop: binding.desktop,
+            notebook: binding.notebook,
+            transfer_id,
+            manifest,
+        }
+    }
+
+    /// One upload from a phone that is paired with exactly this folder.
+    fn receive_backup(
+        destination: &Path,
+        active_vaults: &[PathBuf],
+        transfer_id: &str,
+        manifest: &TransferManifest,
+        source: impl Read,
+    ) -> Result<Receipt, String> {
+        let pairing = authority();
+        let authorization = pair(&pairing, binding(destination));
+        let upload = upload(&authorization, transfer_id, manifest);
+        super::receive_backup(&pairing, destination, active_vaults, &upload, source)
+    }
+
+    fn zip_name(binding: &Binding, transfer_id: &str) -> String {
+        format!("phone-{}-{transfer_id}.zip", binding.owner_tag())
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Input that must never be read.
+    struct Untouched;
+
+    impl Read for Untouched {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("the receiver read input before refusing")
+        }
+    }
+
+    /// Yields the ZIP, and runs the action once when half of it was read.
+    struct Halfway<'a, F: FnMut()> {
+        zip: &'a [u8],
+        read: usize,
+        action: F,
+    }
+
+    impl<F: FnMut()> Read for Halfway<'_, F> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let half = self.zip.len() / 2;
+            if self.read == half {
+                (self.action)();
+            }
+            let end = if self.read < half {
+                half
+            } else {
+                self.zip.len()
+            };
+            let count = (&self.zip[self.read..end]).read(buffer)?;
+            self.read += count;
+            Ok(count)
+        }
+    }
+
+    fn is_free(pairing: &Authority) -> bool {
+        !matches!(pairing.try_lock(), Err(TryLockError::WouldBlock))
+    }
 
     fn fixture(entries: &[(&str, &[u8])]) -> (Vec<u8>, TransferManifest) {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -543,12 +796,12 @@ mod tests {
             );
         });
         // A directory occupying the destination simulates a publication failure after fsync.
-        let unavailable = dest.path().join(format!("phone-{OTHER}.zip"));
+        let unavailable = dest.path().join(zip_name(&binding(dest.path()), OTHER));
         fs::create_dir(&unavailable).unwrap();
         assert!(receive_backup(dest.path(), &[], OTHER, &manifest, zip.as_slice()).is_err());
         assert!(unavailable.is_dir());
         assert_eq!(
-            fs::read(dest.path().join(format!("phone-{ID}.zip"))).unwrap(),
+            fs::read(dest.path().join(zip_name(&binding(dest.path()), ID))).unwrap(),
             zip
         );
         assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 2);
@@ -908,5 +1161,332 @@ mod tests {
         let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
         assert!(receive_backup(&link, &[], ID, &manifest, zip.as_slice()).is_err());
         assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn refuses_stale_authorization_before_reading_input() {
+        let dest = tempfile::tempdir().unwrap();
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        let bound = binding(dest.path());
+        let phone = bound.phone;
+        let endings: [fn(&Authority, Binding); 3] = [
+            |pairing, bound| pairing.lock().unwrap().revoke(bound.phone).unwrap(),
+            // The record stays behind, but this process no longer trusts the phone.
+            |pairing, bound| {
+                let mut pairing = pairing.lock().unwrap();
+                pairing.store_mut().fail_remove = true;
+                assert_eq!(pairing.revoke(bound.phone), Err(PairingError::Storage));
+            },
+            // Pairing again, even with the same values, ends earlier work.
+            |pairing, bound| {
+                pair(pairing, bound);
+            },
+        ];
+        for end in endings {
+            let pairing = authority();
+            let old = pair(&pairing, bound);
+            end(&pairing, bound);
+            let error = super::receive_backup(
+                &pairing,
+                dest.path(),
+                &[],
+                &upload(&old, ID, &manifest),
+                Untouched,
+            )
+            .unwrap_err();
+            assert_eq!(error, refused());
+            assert!(names(dest.path()).is_empty());
+        }
+
+        // After a failed removal, only a completed new pairing allows a backup.
+        let pairing = authority();
+        pair(&pairing, bound);
+        pairing.lock().unwrap().store_mut().fail_remove = true;
+        pairing.lock().unwrap().revoke(phone).unwrap_err();
+        assert!(pairing.lock().unwrap().authorize(bound).is_err());
+        let fresh = pair(&pairing, bound);
+        let fresh = upload(&fresh, ID, &manifest);
+        super::receive_backup(&pairing, dest.path(), &[], &fresh, zip.as_slice()).unwrap();
+    }
+
+    #[test]
+    fn refuses_another_peer_notebook_or_folder_before_reading_input() {
+        let root = tempfile::tempdir().unwrap();
+        let (paired, other) = (root.path().join("paired"), root.path().join("other"));
+        fs::create_dir(&paired).unwrap();
+        fs::create_dir(&other).unwrap();
+        let (_, manifest) = fixture(&[("Note.md", b"saved")]);
+        let pairing = authority();
+        let authorization = pair(&pairing, binding(&paired));
+        let valid = || upload(&authorization, ID, &manifest);
+        for (case, folder, upload) in [
+            (
+                "phone",
+                &paired,
+                Upload {
+                    phone: PhoneId::new([9; 32]),
+                    ..valid()
+                },
+            ),
+            (
+                "desktop",
+                &paired,
+                Upload {
+                    desktop: DesktopId::new([9; 32]),
+                    ..valid()
+                },
+            ),
+            (
+                "notebook",
+                &paired,
+                Upload {
+                    notebook: NotebookId::new([9; 32]),
+                    ..valid()
+                },
+            ),
+            ("folder", &other, valid()),
+        ] {
+            let error =
+                super::receive_backup(&pairing, folder, &[], &upload, Untouched).unwrap_err();
+            assert_eq!(error, refused(), "{case}");
+        }
+        // A stranger learns nothing about the folder, not even that it is missing.
+        pairing
+            .lock()
+            .unwrap()
+            .revoke(binding(&paired).phone)
+            .unwrap();
+        let missing = root.path().join("missing");
+        let error =
+            super::receive_backup(&pairing, &missing, &[], &valid(), Untouched).unwrap_err();
+        assert_eq!(error, refused());
+        assert!(names(&paired).is_empty() && names(&other).is_empty());
+    }
+
+    #[test]
+    fn revocation_during_staging_is_not_blocked_and_wins() {
+        let dest = tempfile::tempdir().unwrap();
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        let pairing = authority();
+        let bound = binding(dest.path());
+        let authorization = pair(&pairing, bound);
+        let source = Halfway {
+            zip: &zip,
+            read: 0,
+            action: || {
+                assert_eq!(names(dest.path()).len(), 1, "staging has begun");
+                // try_lock proves that streaming holds no lock, without risking a deadlock.
+                let mut pairing = pairing.try_lock().expect("streaming held the lock");
+                pairing.revoke(bound.phone).unwrap();
+            },
+        };
+        let upload = upload(&authorization, ID, &manifest);
+        let error = super::receive_backup(&pairing, dest.path(), &[], &upload, source).unwrap_err();
+        assert_eq!(error, refused());
+        assert!(names(dest.path()).is_empty());
+    }
+
+    #[test]
+    fn a_change_just_before_publication_wins_and_keeps_prior_backups() {
+        let dest = tempfile::tempdir().unwrap();
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        let pairing = authority();
+        let bound = binding(dest.path());
+        let mut authorization = pair(&pairing, bound);
+        let first = upload(&authorization, ID, &manifest);
+        super::receive_backup(&pairing, dest.path(), &[], &first, zip.as_slice()).unwrap();
+
+        let changes: [fn(&Authority, Binding); 2] = [
+            |pairing, bound| {
+                pair(pairing, bound);
+            },
+            |pairing, bound| pairing.lock().unwrap().revoke(bound.phone).unwrap(),
+        ];
+        for change in changes {
+            let error = receive(
+                &pairing,
+                dest.path(),
+                &[],
+                &upload(&authorization, OTHER, &manifest),
+                zip.as_slice(),
+                |step| {
+                    assert_eq!(step, Step::Staged, "nothing may follow the change");
+                    assert!(is_free(&pairing));
+                    change(&pairing, bound);
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error, refused());
+            assert_eq!(names(dest.path()), [zip_name(&bound, ID)]);
+            assert_eq!(
+                fs::read(dest.path().join(zip_name(&bound, ID))).unwrap(),
+                zip
+            );
+            authorization = pair(&pairing, bound);
+        }
+    }
+
+    #[test]
+    fn revocation_waits_for_publication_and_keeps_the_finished_zip() {
+        let dest = tempfile::tempdir().unwrap();
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        let pairing = authority();
+        let bound = binding(dest.path());
+        let authorization = pair(&pairing, bound);
+        let target = dest.path().join(zip_name(&bound, ID));
+        let upload = upload(&authorization, ID, &manifest);
+        let steps = Cell::new(0);
+        std::thread::scope(|scope| {
+            // Dropped if the receipt fails early, so the other thread cannot wait forever.
+            let (permitted, start) = mpsc::channel();
+            let (pairing, target) = (&pairing, &target);
+            let revocation = scope.spawn(move || {
+                start.recv().unwrap();
+                // Asked for before the ZIP exists, granted only after it does.
+                let mut pairing = pairing.lock().unwrap();
+                let published = target.exists();
+                pairing.revoke(bound.phone).unwrap();
+                published
+            });
+            let receipt = receive(pairing, dest.path(), &[], &upload, zip.as_slice(), |step| {
+                steps.set(steps.get() + 1);
+                match step {
+                    Step::Staged => assert!(is_free(pairing)),
+                    Step::Permitted => {
+                        assert!(!is_free(pairing) && !target.exists());
+                        permitted.send(()).unwrap();
+                    }
+                    Step::Published => assert!(!is_free(pairing) && target.exists()),
+                    Step::Compared => panic!("this is not a replay"),
+                }
+            })
+            .unwrap();
+            assert_eq!(&receipt.path, target);
+            assert!(revocation.join().unwrap());
+        });
+        assert_eq!(steps.get(), 3);
+        assert_eq!(fs::read(&target).unwrap(), zip);
+        assert_eq!(names(dest.path()).len(), 1);
+
+        // The finished ZIP stays, but the revoked phone can no longer ask about it.
+        let error =
+            super::receive_backup(&pairing, dest.path(), &[], &upload, Untouched).unwrap_err();
+        assert_eq!(error, refused());
+    }
+
+    #[test]
+    fn revocation_while_comparing_a_replay_hides_match_and_conflict() {
+        let dest = tempfile::tempdir().unwrap();
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        let (different, changed) = fixture(&[("Note.md", b"changed")]);
+        let pairing = authority();
+        let bound = binding(dest.path());
+        let first = pair(&pairing, bound);
+        let first = upload(&first, ID, &manifest);
+        super::receive_backup(&pairing, dest.path(), &[], &first, zip.as_slice()).unwrap();
+        for (zip, manifest) in [(&zip, &manifest), (&different, &changed)] {
+            let authorization = pair(&pairing, bound);
+            let compared = Cell::new(false);
+            let error = receive(
+                &pairing,
+                dest.path(),
+                &[],
+                &upload(&authorization, ID, manifest),
+                zip.as_slice(),
+                |step| {
+                    if step == Step::Compared {
+                        let mut pairing = pairing.try_lock().expect("comparing held the lock");
+                        pairing.revoke(bound.phone).unwrap();
+                        compared.set(true);
+                    }
+                },
+            )
+            .unwrap_err();
+            assert!(compared.get());
+            assert_eq!(error, refused());
+        }
+        assert_eq!(names(dest.path()), [zip_name(&bound, ID)]);
+        assert_eq!(
+            fs::read(dest.path().join(zip_name(&bound, ID))).unwrap(),
+            zip
+        );
+    }
+
+    #[test]
+    fn retries_after_interruption_and_pairing_again_return_one_receipt() {
+        let dest = tempfile::tempdir().unwrap();
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        let pairing = authority();
+        let bound = binding(dest.path());
+        let authorization = pair(&pairing, bound);
+        let retry = upload(&authorization, ID, &manifest);
+        let receive =
+            |source: &[u8]| super::receive_backup(&pairing, dest.path(), &[], &retry, source);
+        assert!(receive(&zip[..zip.len() / 2])
+            .unwrap_err()
+            .contains("ended before"));
+        assert!(names(dest.path()).is_empty());
+        let receipt = std::thread::scope(|scope| {
+            let first = scope.spawn(|| receive(&zip));
+            let second = scope.spawn(|| receive(&zip));
+            let receipt = first.join().unwrap().unwrap();
+            assert_eq!(second.join().unwrap().unwrap(), receipt);
+            receipt
+        });
+        assert_eq!(receive(&zip).unwrap(), receipt);
+
+        let again = pair(&pairing, bound);
+        let again = upload(&again, ID, &manifest);
+        let replay = super::receive_backup(&pairing, dest.path(), &[], &again, zip.as_slice());
+        assert_eq!(replay.unwrap(), receipt);
+        assert_eq!(names(dest.path()).len(), 1);
+    }
+
+    #[test]
+    fn phones_and_notebooks_sharing_a_folder_cannot_probe_each_other() {
+        let dest = tempfile::tempdir().unwrap();
+        let pairing = authority();
+        let first = binding(dest.path());
+        let owners = [
+            first,
+            Binding {
+                phone: PhoneId::new([9; 32]),
+                ..first
+            },
+            Binding {
+                notebook: NotebookId::new([9; 32]),
+                ..first
+            },
+        ];
+        // The same transfer ID with other contents is no conflict for another owner.
+        for (count, (owner, contents)) in owners.into_iter().zip([b"a", b"b", b"c"]).enumerate() {
+            let (zip, manifest) = fixture(&[("Note.md", contents)]);
+            let authorization = pair(&pairing, owner);
+            let upload = upload(&authorization, ID, &manifest);
+            let receipt =
+                super::receive_backup(&pairing, dest.path(), &[], &upload, zip.as_slice()).unwrap();
+            assert_eq!(fs::read(receipt.path).unwrap(), zip);
+            assert_eq!(names(dest.path()).len(), count + 1);
+        }
+    }
+
+    #[test]
+    fn a_damaged_authority_refuses() {
+        let dest = tempfile::tempdir().unwrap();
+        let (_, manifest) = fixture(&[("Note.md", b"saved")]);
+        let pairing = authority();
+        let authorization = pair(&pairing, binding(dest.path()));
+        std::thread::scope(|scope| {
+            let panicked = scope.spawn(|| {
+                let _held = pairing.lock().unwrap();
+                panic!("expected by this test");
+            });
+            assert!(panicked.join().is_err());
+        });
+        let upload = upload(&authorization, ID, &manifest);
+        let error =
+            super::receive_backup(&pairing, dest.path(), &[], &upload, Untouched).unwrap_err();
+        assert_eq!(error, refused());
+        assert!(names(dest.path()).is_empty());
     }
 }

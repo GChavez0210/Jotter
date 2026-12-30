@@ -2,13 +2,14 @@
 //!
 //! This module only decides. The caller owns the transport, the screens, token generation and
 //! durable storage, and passes in one monotonic clock. Keep one [`Pairing`] behind one lock for
-//! the lifetime of its callbacks and authorizations. Hold that lock from [`Pairing::is_current`]
-//! until a received backup is published. Otherwise a revocation can slip in between the check
-//! and the publish.
+//! the lifetime of its callbacks and authorizations. [`super::receiver::receive_backup`] holds
+//! that lock from [`Pairing::is_current`] until a received backup is published. Otherwise a
+//! revocation could slip in between the check and the publish.
 
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::Path;
 use std::time::Duration;
 
 // Provisional limits, to be settled together with the transport and the invitation format.
@@ -48,6 +49,18 @@ opaque! {
     SessionId,
 }
 
+impl DestinationId {
+    /// Binds a pairing to a canonical path. Moving the folder requires pairing again. Replacing
+    /// the folder at the same path keeps its ID. The caller passes an already canonical path.
+    pub fn for_folder(canonical: &Path) -> Self {
+        let mut digest = Sha256::new();
+        digest.update(b"jotter backup destination v1\0");
+        // Use native path bytes to avoid collapsing distinct paths through lossy UTF-8.
+        digest.update(canonical.as_os_str().as_encoded_bytes());
+        Self(digest.finalize().into())
+    }
+}
+
 /// A digest of the one-time invitation secret. The offline model uses ordinary equality.
 /// Before exposing claims to a network peer, use a vetted constant-time comparison.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,6 +85,22 @@ pub struct Binding {
     pub desktop: DesktopId,
     pub notebook: NotebookId,
     pub destination: DestinationId,
+}
+
+impl Binding {
+    /// Separates the backups of phones and notebooks that share a folder, so one phone cannot
+    /// collide with or probe another's transfer IDs. Pairing the same phone and notebook again
+    /// keeps the value.
+    pub(super) fn owner_tag(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"jotter backup owner v1\0");
+        digest.update(self.phone.0);
+        digest.update(self.notebook.0);
+        digest.finalize()[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +176,12 @@ pub struct Authorization {
     issued: u64,
 }
 
+impl Authorization {
+    pub fn binding(&self) -> &Binding {
+        &self.binding
+    }
+}
+
 #[derive(Debug)]
 enum State {
     Idle,
@@ -187,6 +222,11 @@ impl<S: BindingStore> Pairing<S> {
             changed: HashMap::new(),
             blocked: HashSet::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn store_mut(&mut self) -> &mut S {
+        &mut self.store
     }
 
     pub fn status(&mut self, now: Duration) -> Status {
