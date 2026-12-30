@@ -6,7 +6,7 @@ use jotter_core::vault::{is_link_metadata, validate_entry_name};
 use sha2::{Digest, Sha256};
 use std::collections::{hash_map::Entry, HashMap};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
@@ -15,6 +15,11 @@ use unicode_normalization::UnicodeNormalization;
 const MAX_ENTRIES: usize = 50_000;
 const MAX_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 2 * MAX_UNCOMPRESSED_BYTES;
+const MAX_ZIP_INDEX_BYTES: u64 = 32 * 1024 * 1024;
+// Extra fields and comments can expand when decoded, unlike raw filename bytes.
+const MAX_ZIP_OPTIONAL_BYTES: u64 = 256 * 1024;
+const ZIP_END_BYTES: usize = 22;
+const ZIP_ENTRY_BYTES: usize = 46;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_SEGMENTS: usize = 64;
 
@@ -71,8 +76,6 @@ pub fn receive_backup(
         return Err("Backup archive does not match the expected digest.".into());
     }
     let file = part.as_file_mut();
-    file.rewind()
-        .map_err(|_| "Cannot rewind the staged backup.")?;
     check_zip(file, expected)?;
     file.sync_all()
         .map_err(|_| "Cannot make the staged backup durable.")?;
@@ -257,8 +260,95 @@ fn check_path<'a>(
     Ok(())
 }
 
+fn check_zip_index(
+    file: &mut (impl Read + Seek),
+    expected_count: usize,
+    max_index_bytes: u64,
+) -> Result<(), String> {
+    let invalid = "Backup ZIP has an invalid index.";
+    let file_end = file.seek(SeekFrom::End(0)).map_err(|_| invalid)?;
+    let tail_start = file_end.saturating_sub((ZIP_END_BYTES + usize::from(u16::MAX)) as u64);
+    let mut tail = vec![0; (file_end - tail_start) as usize];
+    file.seek(SeekFrom::Start(tail_start))
+        .map_err(|_| invalid)?;
+    file.read_exact(&mut tail).map_err(|_| invalid)?;
+
+    // The phone writes a single-disk ZIP32 with a contiguous index and no bytes after
+    // the comment. Check the last footer candidate the ZIP reader could parse, including
+    // any candidate inside a comment, before trusting its count or offsets.
+    let (end_index, end) = tail
+        .windows(ZIP_END_BYTES)
+        .enumerate()
+        .rev()
+        .find(|(index, end)| {
+            end.starts_with(b"PK\x05\x06")
+                && index + ZIP_END_BYTES + usize::from(zip_u16(end, 20)) <= tail.len()
+        })
+        .ok_or(invalid)?;
+    let count = usize::from(zip_u16(end, 10));
+    let size = u64::from(zip_u32(end, 12));
+    let start = u64::from(zip_u32(end, 16));
+    let index_end = tail_start + end_index as u64;
+    if end_index + ZIP_END_BYTES + usize::from(zip_u16(end, 20)) != tail.len()
+        || end[4..8] != [0; 4]
+        || usize::from(zip_u16(end, 8)) != count
+        || start + size != index_end
+    {
+        return Err(invalid.into());
+    }
+    if count > MAX_ENTRIES || size > max_index_bytes {
+        return Err("Backup ZIP exceeds the index limits.".into());
+    }
+    if count == 0 || count != expected_count {
+        return Err("Backup ZIP file count does not match the manifest.".into());
+    }
+
+    // A fixed-header walk proves the sizes of all entries before the ZIP reader can
+    // allocate their variable fields. The byte budget applies to the whole directory.
+    let mut offset = start;
+    let mut optional_bytes = 0;
+    for _ in 0..count {
+        let mut header = [0; ZIP_ENTRY_BYTES];
+        if offset + ZIP_ENTRY_BYTES as u64 > index_end {
+            return Err(invalid.into());
+        }
+        file.seek(SeekFrom::Start(offset)).map_err(|_| invalid)?;
+        file.read_exact(&mut header).map_err(|_| invalid)?;
+        let name = usize::from(zip_u16(&header, 28));
+        let extra = u64::from(zip_u16(&header, 30));
+        let comment = u64::from(zip_u16(&header, 32));
+        if !header.starts_with(b"PK\x01\x02") || name == 0 || name > MAX_PATH_BYTES {
+            return Err(invalid.into());
+        }
+        optional_bytes += extra + comment;
+        if optional_bytes > MAX_ZIP_OPTIONAL_BYTES {
+            return Err("Backup ZIP exceeds the index limits.".into());
+        }
+        offset += ZIP_ENTRY_BYTES as u64 + name as u64 + extra + comment;
+    }
+    if offset != index_end {
+        return Err(invalid.into());
+    }
+    Ok(())
+}
+
+fn zip_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn zip_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..][..4].try_into().unwrap())
+}
+
 fn check_zip(file: &mut File, mut expected: HashMap<&str, &ManifestFile>) -> Result<(), String> {
-    let mut archive = zip::ZipArchive::new(file).map_err(|_| "Backup is not a readable ZIP.")?;
+    check_zip_index(file, expected.len(), MAX_ZIP_INDEX_BYTES)?;
+    // For the checked footer, require the checked directory offset. It abuts the
+    // footer, so zip 9.1.3 does not fall back to other candidates on a parse error.
+    let config = zip::read::Config {
+        archive_offset: zip::read::ArchiveOffset::Known(0),
+    };
+    let mut archive =
+        zip::ZipArchive::with_config(config, file).map_err(|_| "Backup is not a readable ZIP.")?;
     if archive.len() != expected.len() {
         return Err("Backup ZIP file count does not match the manifest.".into());
     }
@@ -297,7 +387,7 @@ fn check_zip(file: &mut File, mut expected: HashMap<&str, &ManifestFile>) -> Res
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
-    use zip::write::SimpleFileOptions;
+    use zip::write::{FullFileOptions, SimpleFileOptions};
 
     fn fixture(entries: &[(&str, &[u8])]) -> (Vec<u8>, TransferManifest) {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -308,7 +398,12 @@ mod tests {
             .iter()
             .map(|(path, contents)| {
                 writer
-                    .start_file(*path, SimpleFileOptions::default())
+                    .start_file(
+                        *path,
+                        SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Deflated)
+                            .unix_permissions(0o644),
+                    )
                     .unwrap();
                 writer.write_all(contents).unwrap();
                 ManifestFile {
@@ -637,6 +732,150 @@ mod tests {
             sha256: Sha256::digest(b"saved").into(),
         });
         assert!(refusal(ID, &manifest, &zip).contains("collide"));
+    }
+
+    #[test]
+    fn refuses_data_after_the_zip_footer_and_cleans_up_staging() {
+        let dest = tempfile::tempdir().unwrap();
+        let (mut zip, mut manifest) = fixture(&[("Note.md", b"saved")]);
+        zip.extend_from_slice(b"trailing data");
+        describe_archive(&mut manifest, &zip);
+        assert!(receive_backup(dest.path(), &[], ID, &manifest, zip.as_slice()).is_err());
+        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn zip_index_byte_limit_is_inclusive_and_checked_before_walking_headers() {
+        let (mut zip, _) = fixture(&[("Note.md", b"saved")]);
+        // One 46-byte central header, a 7-byte name, and no extra bytes.
+        assert!(check_zip_index(&mut Cursor::new(&zip), 1, 53).is_ok());
+        let central = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        zip[central] = 0;
+        let mut input = Cursor::new(&zip);
+        let error = check_zip_index(&mut input, 1, 52).unwrap_err();
+        assert!(error.contains("index limits"));
+        assert_eq!(input.position(), zip.len() as u64);
+        assert!(check_zip_index(&mut input, 1, 53)
+            .unwrap_err()
+            .contains("invalid index"));
+    }
+
+    #[test]
+    fn refuses_malformed_index_and_competing_footer_before_publishing() {
+        let dest = tempfile::tempdir().unwrap();
+        let (zip, mut manifest) = fixture(&[("Note.md", b"saved")]);
+        let central = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let end = zip.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+
+        let mut wrong_length = zip.clone();
+        wrong_length[central + 30..central + 32].copy_from_slice(&8u16.to_le_bytes());
+        let mut undercount = zip.clone();
+        undercount[end + 8..end + 12].fill(0);
+        let mut too_many = zip.clone();
+        too_many[end + 8..end + 10].copy_from_slice(&50_001u16.to_le_bytes());
+        too_many[end + 10..end + 12].copy_from_slice(&50_001u16.to_le_bytes());
+        let mut competing_footer = zip;
+        let comment_length = zip_u16(&competing_footer, end + 20) + ZIP_END_BYTES as u16;
+        competing_footer[end + 20..end + 22].copy_from_slice(&comment_length.to_le_bytes());
+        competing_footer.extend_from_slice(b"PK\x05\x06");
+        competing_footer.extend_from_slice(&[0; 18]);
+
+        for rejected in [wrong_length, undercount, too_many, competing_footer] {
+            describe_archive(&mut manifest, &rejected);
+            assert!(receive_backup(dest.path(), &[], ID, &manifest, rejected.as_slice()).is_err());
+            assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn index_check_alone_refuses_each_unsafe_layout() {
+        let check = |zip: &[u8], count| check_zip_index(&mut Cursor::new(zip), count, 1024);
+        let (zip, _) = fixture(&[("Note.md", b"saved")]);
+        let central = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let end = zip.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+        assert!(check(&zip, 1).is_ok());
+        assert!(check(&zip, 2).unwrap_err().contains("does not match"));
+
+        // The archive reader uses the last usable footer, even inside a comment.
+        let mut last_footer = zip.clone();
+        last_footer[end + 20] += ZIP_END_BYTES as u8;
+        last_footer.extend_from_slice(b"PK\x05\x06");
+        last_footer.extend_from_slice(&[0; 18]);
+        // It skips a footer whose own comment runs past the end of the file.
+        let mut unusable_footer = last_footer.clone();
+        *unusable_footer.last_mut().unwrap() = 1;
+        assert!(check(&unusable_footer, 1).is_ok());
+
+        let edit = |offset: usize, value: u8| {
+            let mut zip = zip.clone();
+            zip[offset] = value;
+            zip
+        };
+        // Count the name's 7 bytes as a comment, so only the empty name is wrong.
+        let mut empty_name = edit(central + 28, 0);
+        empty_name[central + 32] = 7;
+        let mut gap_before_footer = edit(end + 12, zip[end + 12] + 1);
+        gap_before_footer.insert(end, 0);
+        for (case, rejected) in [
+            ("last footer", last_footer),
+            ("second disk", edit(end + 4, 1)),
+            ("index on second disk", edit(end + 6, 1)),
+            ("different disk count", edit(end + 8, 2)),
+            (
+                "index not next to footer",
+                edit(end + 12, zip[end + 12] - 1),
+            ),
+            ("gap before footer", gap_before_footer),
+            ("empty name", empty_name),
+        ] {
+            let error = check(&rejected, 1).expect_err(case);
+            assert!(error.contains("invalid index"), "{case}: {error}");
+        }
+
+        let mut too_many = zip.clone();
+        too_many[end + 8..end + 10].copy_from_slice(&50_001u16.to_le_bytes());
+        too_many[end + 10..end + 12].copy_from_slice(&50_001u16.to_le_bytes());
+        let error = check(&too_many, 50_001).unwrap_err();
+        assert!(error.contains("index limits"));
+    }
+
+    #[test]
+    fn index_check_bounds_names_and_comments() {
+        let check = |name_bytes: usize, comment_bytes: usize| {
+            let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for prefix in ["a", "b", "c", "d"] {
+                let options =
+                    FullFileOptions::default().with_file_comment("x".repeat(comment_bytes));
+                let name = format!("{prefix:x<name_bytes$}");
+                writer.start_file(name, options).unwrap();
+            }
+            let mut zip = writer.finish().unwrap();
+            check_zip_index(&mut zip, 4, MAX_ZIP_INDEX_BYTES)
+        };
+        // Four comments of 65,535 bytes stay just below the shared 256 KiB budget.
+        assert!(check(MAX_PATH_BYTES, 65_535).is_ok());
+        assert!(check(MAX_PATH_BYTES + 1, 0)
+            .unwrap_err()
+            .contains("invalid index"));
+    }
+
+    #[test]
+    fn refuses_excessive_aggregate_optional_metadata() {
+        let names = ["A.md", "B.md", "C.md", "D.md", "E.md"];
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut options = FullFileOptions::default();
+        options
+            .add_extra_field(0xf00d, vec![0; 26_500], true)
+            .unwrap();
+        // Neither the extra fields nor the comments alone pass the 256 KiB budget.
+        let options = options.with_file_comment("x".repeat(26_500));
+        for name in names {
+            writer.start_file(name, options.clone()).unwrap();
+        }
+        let zip = writer.finish().unwrap().into_inner();
+        let (_, mut manifest) = fixture(&names.map(|name| (name, b"".as_slice())));
+        describe_archive(&mut manifest, &zip);
+        assert!(refusal(ID, &manifest, &zip).contains("index limits"));
     }
 
     #[test]
