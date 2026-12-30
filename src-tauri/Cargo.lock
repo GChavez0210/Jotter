@@ -2474,6 +2474,7 @@ version = "0.8.3"
 dependencies = [
  "arboard",
  "base64 0.23.1",
+ "caseless",
  "chrono",
  "comrak",
  "dirs",
@@ -2486,6 +2487,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "spellbook",
  "tantivy",
  "tauri",
@@ -2499,6 +2501,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "trash",
+ "unicode-normalization",
  "url",
  "zip",
 ]
