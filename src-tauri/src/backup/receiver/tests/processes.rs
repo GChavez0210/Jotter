@@ -1,6 +1,7 @@
 //! Folder coordination between independent processes. Each child is this test binary running
 //! `child`, and reports and obeys one line at a time, so no test depends on timing.
 
+use super::super::staging::{Hook, Point, HOOK};
 use super::*;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -27,6 +28,14 @@ fn order() -> String {
         std::process::exit(1);
     }
     line.trim().into()
+}
+
+fn wait_at(point: Point, stop: Point) -> io::Result<()> {
+    if point == stop {
+        say("staging");
+        order();
+    }
+    Ok(())
 }
 
 /// Stops half way through the upload until the parent says how it continues.
@@ -74,6 +83,39 @@ fn child() {
                 Err(error) => say(&error),
             }
         }
+        // Stops inside a receipt, once the ZIP is staged or once it is published.
+        "staged" | "published" => {
+            let stop = if role == "staged" {
+                Step::Staged
+            } else {
+                Step::Published
+            };
+            let transfer_id = std::env::var(TRANSFER).unwrap();
+            let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+            let pairing = authority();
+            let authorization = pair(&pairing, binding(&folder));
+            let upload = upload(&authorization, &transfer_id, &manifest);
+            super::super::receive(&pairing, &folder, &[], &upload, zip.as_slice(), |step| {
+                if step == stop {
+                    say("staging");
+                    order();
+                }
+            })
+            .unwrap();
+        }
+        // Stops between two steps of the ownership proof.
+        "part-created" | "part-marked" | "record-created" | "record-written" => {
+            let stop: Hook = match role.as_str() {
+                "part-created" => |point, _| wait_at(point, Point::PartCreated),
+                "part-marked" => |point, _| wait_at(point, Point::PartMarked),
+                "record-created" => |point, _| wait_at(point, Point::RecordCreated),
+                _ => |point, _| wait_at(point, Point::RecordWritten),
+            };
+            HOOK.set(Some(stop));
+            let (_, manifest) = fixture(&[("Note.md", b"saved")]);
+            let transfer_id = std::env::var(TRANSFER).unwrap();
+            let _ = receive_backup(&folder, &[], &transfer_id, &manifest, Untouched);
+        }
         "cleanup" => match lock_for_cleanup(&folder, &[]) {
             Ok(guard) => {
                 say("held");
@@ -89,14 +131,14 @@ fn child() {
     order();
 }
 
-struct Process {
+pub(super) struct Process {
     child: Child,
     orders: ChildStdin,
     replies: mpsc::Receiver<String>,
 }
 
 impl Process {
-    fn start(role: &str, folder: &Path, transfer_id: &str) -> Self {
+    pub(super) fn start(role: &str, folder: &Path, transfer_id: &str) -> Self {
         let module = module_path!().split_once("::").unwrap().1;
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([&format!("{module}::child"), "--exact", "--nocapture"])
@@ -126,17 +168,17 @@ impl Process {
         }
     }
 
-    fn reply(&self) -> String {
+    pub(super) fn reply(&self) -> String {
         self.replies
             .recv_timeout(PATIENCE)
             .expect("the child process gave no answer")
     }
 
-    fn tell(&mut self, order: &str) {
+    pub(super) fn tell(&mut self, order: &str) {
         writeln!(self.orders, "{order}").unwrap();
     }
 
-    fn kill(&mut self) {
+    pub(super) fn kill(&mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
     }
@@ -149,7 +191,7 @@ impl Drop for Process {
     }
 }
 
-fn transferring(folder: &Path, transfer_id: &str) -> Process {
+pub(super) fn transferring(folder: &Path, transfer_id: &str) -> Process {
     let process = Process::start("transfer", folder, transfer_id);
     assert_eq!(process.reply(), "staging");
     process
@@ -176,7 +218,7 @@ fn cleanup_refusal(folder: &Path) -> String {
 }
 
 /// The OS may release the locks of a killed process a moment after it has ended.
-fn eventually<T>(attempt: impl Fn() -> Result<T, String>) -> T {
+pub(super) fn eventually<T>(attempt: impl Fn() -> Result<T, String>) -> T {
     let deadline = Instant::now() + PATIENCE;
     loop {
         match attempt() {
