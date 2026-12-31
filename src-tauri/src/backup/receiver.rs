@@ -62,7 +62,31 @@ pub struct Upload<'a> {
     pub manifest: &'a TransferManifest,
 }
 
-/// Points where a revocation can compete with a receipt. Tests act on them.
+/// Asks what became of one earlier upload whose answer was lost. The identities and notebook come
+/// from the authenticated session that carries it, as for an `Upload`.
+pub struct ReceiptQuery<'a> {
+    pub authorization: &'a Authorization,
+    pub phone: PhoneId,
+    pub desktop: DesktopId,
+    pub notebook: NotebookId,
+    pub transfer_id: &'a str,
+    pub archive_bytes: u64,
+    pub archive_sha256: [u8; 32],
+}
+
+/// What the backup folder holds for one transfer ID. A folder or file that cannot be checked is
+/// an error instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptStatus {
+    /// The published ZIP has exactly the expected bytes.
+    Match,
+    /// Nothing was published under this ID.
+    Missing,
+    /// The ID is taken by something other than the expected ZIP.
+    Conflict,
+}
+
+/// Points where a revocation or a file change can compete with a receipt. Tests act on them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     /// The ZIP is staged and checked. The pairing lock is free.
@@ -71,7 +95,11 @@ enum Step {
     Permitted,
     /// The ZIP is published. The pairing lock is still held.
     Published,
-    /// An existing ZIP was compared for a replay. The pairing lock is free.
+    /// The query resolved the authorized directory. The pairing lock is free.
+    Located,
+    /// A stored ZIP was inspected by name and is about to be opened. The pairing lock is free.
+    Inspected,
+    /// A stored ZIP was compared for a replay or a query. The pairing lock is free.
     Compared,
 }
 
@@ -108,27 +136,15 @@ fn receive<S: BindingStore>(
         manifest,
         ..
     } = *upload;
-    // Settle who is asking before any answer can depend on the folder or its contents.
-    let binding = authorization.binding();
-    if (upload.phone, upload.desktop, upload.notebook)
-        != (binding.phone, binding.desktop, binding.notebook)
-    {
-        return Err(refused());
-    }
-    drop(lock_current(pairing, authorization)?);
-    if transfer_id.len() != 32
-        || !transfer_id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err("Invalid backup transfer ID.".into());
-    }
-    let destination = checked_destination(destination, active_vaults)?;
-    if DestinationId::for_folder(&destination) != binding.destination {
-        return Err(refused());
-    }
+    let (destination, target) = locate(
+        pairing,
+        authorization,
+        (upload.phone, upload.desktop, upload.notebook),
+        transfer_id,
+        destination,
+        active_vaults,
+    )?;
     let (expected, uncompressed_bytes) = check_manifest(manifest)?;
-    let target = destination.join(format!("phone-{}-{transfer_id}.zip", binding.owner_tag()));
     let mut part = tempfile::Builder::new()
         .prefix(".receive-")
         .suffix(".part")
@@ -162,7 +178,10 @@ fn receive<S: BindingStore>(
     } else {
         // The published ZIP itself is the durable receipt record. A crash after publish
         // requires no sidecar repair. Never replace a prior ZIP, even on simultaneous retries.
-        let replay = verify_replay(&target, manifest).and_then(|()| sync_directory(&destination));
+        let replay = match compare_stored(&target, manifest.archive_bytes, digest, &step) {
+            Ok(ReceiptStatus::Match) => sync_directory(&destination),
+            _ => Err("This backup ID already belongs to a different receipt.".into()),
+        };
         step(Step::Compared);
         // Hashing the prior ZIP took time without the lock. Say nothing about it, not even
         // that the ID conflicts, unless the phone is still paired.
@@ -176,6 +195,91 @@ fn receive<S: BindingStore>(
         files: manifest.files.len(),
         uncompressed_bytes,
     })
+}
+
+/// Report what an earlier upload left in the backup folder, without another upload. The folder
+/// rules of `receive_backup` apply. Nothing is written. `Match` means that the stored bytes were
+/// read and verified now, and that the ZIP is as durable as after a receipt.
+///
+/// The pairing lock is not held while reading or hashing. A revocation during that time wins, and
+/// the phone then learns nothing about the ZIP.
+pub fn query_receipt<S: BindingStore>(
+    pairing: &Mutex<Pairing<S>>,
+    destination: &Path,
+    active_vaults: &[PathBuf],
+    query: &ReceiptQuery<'_>,
+) -> Result<ReceiptStatus, String> {
+    look_up(pairing, destination, active_vaults, query, |_| {})
+}
+
+fn look_up<S: BindingStore>(
+    pairing: &Mutex<Pairing<S>>,
+    destination: &Path,
+    active_vaults: &[PathBuf],
+    query: &ReceiptQuery<'_>,
+    step: impl Fn(Step),
+) -> Result<ReceiptStatus, String> {
+    let (resolved, target) = locate(
+        pairing,
+        query.authorization,
+        (query.phone, query.desktop, query.notebook),
+        query.transfer_id,
+        destination,
+        active_vaults,
+    )?;
+    if !(1..=MAX_ARCHIVE_BYTES).contains(&query.archive_bytes) {
+        return Err("Backup is empty or exceeds the receipt limits.".into());
+    }
+    step(Step::Located);
+    let status = compare_stored(&target, query.archive_bytes, query.archive_sha256, &step);
+    let status = match status {
+        // The receipt may have been lost because the app stopped before this step. The phone can
+        // discard its copy after a match, so the ZIP must survive a power loss first.
+        Ok(ReceiptStatus::Match) => sync_directory(&resolved).map(|()| ReceiptStatus::Match),
+        Ok(ReceiptStatus::Missing) => {
+            checked_destination(destination, active_vaults).and_then(|current| {
+                if current != resolved {
+                    return Err("Backup destination changed during lookup.".into());
+                }
+                Ok(ReceiptStatus::Missing)
+            })
+        }
+        other => other,
+    };
+    step(Step::Compared);
+    // Any answer, even an error, describes this phone's files.
+    drop(lock_current(pairing, query.authorization)?);
+    status
+}
+
+/// Settle who is asking before any answer can depend on the folder or its contents, then return
+/// the resolved folder and the one path where this owner's ZIP for the transfer ID belongs.
+fn locate<S: BindingStore>(
+    pairing: &Mutex<Pairing<S>>,
+    authorization: &Authorization,
+    peer: (PhoneId, DesktopId, NotebookId),
+    transfer_id: &str,
+    destination: &Path,
+    active_vaults: &[PathBuf],
+) -> Result<(PathBuf, PathBuf), String> {
+    let binding = authorization.binding();
+    if peer != (binding.phone, binding.desktop, binding.notebook) {
+        return Err(refused());
+    }
+    drop(lock_current(pairing, authorization)?);
+    if transfer_id.len() != 32
+        || !transfer_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err("Invalid backup transfer ID.".into());
+    }
+    let destination = checked_destination(destination, active_vaults)?;
+    if DestinationId::for_folder(&destination) != binding.destination {
+        return Err(refused());
+    }
+    let target = destination.join(format!("phone-{}-{transfer_id}.zip", binding.owner_tag()));
+    Ok((destination, target))
 }
 
 /// The same answer for every refusal, so a peer cannot tell the reasons apart.
@@ -224,22 +328,67 @@ fn checked_destination(destination: &Path, active_vaults: &[PathBuf]) -> Result<
     Ok(destination)
 }
 
-fn verify_replay(target: &Path, manifest: &TransferManifest) -> Result<(), String> {
-    let conflict = "This backup ID already belongs to a different receipt.";
-    let metadata = fs::symlink_metadata(target).map_err(|_| conflict)?;
-    if !metadata.is_file()
-        || is_link_metadata(&metadata)
-        || metadata.len() != manifest.archive_bytes
-    {
-        return Err(conflict.into());
+/// Compare the ZIP stored at `target` with the expected bytes. Only a name that does not exist is
+/// `Missing`. A link, a directory or other contents are a `Conflict`.
+fn compare_stored(
+    target: &Path,
+    archive_bytes: u64,
+    archive_sha256: [u8; 32],
+    step: impl Fn(Step),
+) -> Result<ReceiptStatus, String> {
+    let unreadable = "Cannot check the stored backup.";
+    let named = match fs::symlink_metadata(target) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ReceiptStatus::Missing),
+        result => result.map_err(|_| unreadable)?,
+    };
+    if !named.is_file() || is_link_metadata(&named) {
+        return Ok(ReceiptStatus::Conflict);
     }
-    let file = File::open(target).map_err(|_| conflict)?;
-    if stream_digest(file, manifest.archive_bytes, io::sink()).map_err(|_| conflict)?
-        != manifest.archive_sha256
-    {
-        return Err(conflict.into());
+    step(Step::Inspected);
+    let file = open_inspected(target, &named).map_err(|_| unreadable)?;
+    if file.metadata().map_err(|_| unreadable)?.len() != archive_bytes {
+        return Ok(ReceiptStatus::Conflict);
     }
-    Ok(())
+    let digest = stream_digest(file, archive_bytes, io::sink()).map_err(|_| unreadable)?;
+    Ok(if digest == archive_sha256 {
+        ReceiptStatus::Match
+    } else {
+        ReceiptStatus::Conflict
+    })
+}
+
+/// Open the inspected file without following a link at the final component. The destination
+/// and its parents must be trusted. Hard links to regular files are treated as regular files
+/// and their bytes are verified.
+fn open_inspected(target: &Path, named: &fs::Metadata) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open a link itself instead of its target. The check below then refuses it.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(target)?;
+    let opened = file.metadata()?;
+    // Reject replacement even when the newly opened Unix file is also a regular file.
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        (opened.dev(), opened.ino()) == (named.dev(), named.ino())
+    };
+    #[cfg(not(unix))]
+    let same = opened.file_type() == named.file_type();
+    if !same || !opened.is_file() || is_link_metadata(&opened) {
+        return Err(io::Error::other("the stored backup was replaced"));
+    }
+    Ok(file)
 }
 
 /// Hash the exact streamed bytes. Read at most one byte past the declared limit to distinguish
@@ -1361,7 +1510,9 @@ mod tests {
                         permitted.send(()).unwrap();
                     }
                     Step::Published => assert!(!is_free(pairing) && target.exists()),
-                    Step::Compared => panic!("this is not a replay"),
+                    Step::Located | Step::Inspected | Step::Compared => {
+                        panic!("this is not a replay")
+                    }
                 }
             })
             .unwrap();
@@ -1492,5 +1643,450 @@ mod tests {
             super::receive_backup(&pairing, dest.path(), &[], &upload, Untouched).unwrap_err();
         assert_eq!(error, refused());
         assert!(names(dest.path()).is_empty());
+    }
+
+    fn query<'a>(
+        authorization: &'a Authorization,
+        transfer_id: &'a str,
+        manifest: &TransferManifest,
+    ) -> ReceiptQuery<'a> {
+        let binding = *authorization.binding();
+        ReceiptQuery {
+            authorization,
+            phone: binding.phone,
+            desktop: binding.desktop,
+            notebook: binding.notebook,
+            transfer_id,
+            archive_bytes: manifest.archive_bytes,
+            archive_sha256: manifest.archive_sha256,
+        }
+    }
+
+    /// A folder with one published backup whose answer the phone never received.
+    fn lost_answer() -> (
+        tempfile::TempDir,
+        Authority,
+        Binding,
+        Vec<u8>,
+        TransferManifest,
+    ) {
+        let dest = tempfile::tempdir().unwrap();
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        let pairing = authority();
+        let bound = binding(dest.path());
+        let authorization = pair(&pairing, bound);
+        let upload = upload(&authorization, ID, &manifest);
+        super::receive_backup(&pairing, dest.path(), &[], &upload, zip.as_slice()).unwrap();
+        (dest, pairing, bound, zip, manifest)
+    }
+
+    #[test]
+    fn query_after_a_lost_answer_matches_without_changing_the_folder() {
+        let (dest, pairing, bound, zip, manifest) = lost_answer();
+        // The phone may ask in a new session, after pairing again.
+        let authorization = pair(&pairing, bound);
+        let ask = |id, manifest: &TransferManifest| {
+            query_receipt(
+                &pairing,
+                dest.path(),
+                &[],
+                &query(&authorization, id, manifest),
+            )
+        };
+        for _ in 0..2 {
+            assert_eq!(ask(ID, &manifest), Ok(ReceiptStatus::Match));
+        }
+        assert_eq!(ask(OTHER, &manifest), Ok(ReceiptStatus::Missing));
+        let (_, longer) = fixture(&[("Note.md", b"saved"), ("Other.md", b"more")]);
+        assert_eq!(ask(ID, &longer), Ok(ReceiptStatus::Conflict));
+
+        let stored = dest.path().join(zip_name(&bound, ID));
+        assert_eq!(names(dest.path()), [zip_name(&bound, ID)]);
+        assert_eq!(fs::read(&stored).unwrap(), zip);
+
+        // Same length, so only the bytes on disk can tell.
+        let mut changed = zip.clone();
+        changed[0] ^= 1;
+        fs::write(&stored, &changed).unwrap();
+        assert_eq!(ask(ID, &manifest), Ok(ReceiptStatus::Conflict));
+        fs::write(&stored, &zip[1..]).unwrap();
+        assert_eq!(ask(ID, &manifest), Ok(ReceiptStatus::Conflict));
+        fs::remove_file(&stored).unwrap();
+        assert_eq!(ask(ID, &manifest), Ok(ReceiptStatus::Missing));
+        fs::create_dir(&stored).unwrap();
+        assert_eq!(ask(ID, &manifest), Ok(ReceiptStatus::Conflict));
+    }
+
+    #[test]
+    fn query_ignores_staging_and_names_without_an_owner() {
+        let dest = tempfile::tempdir().unwrap();
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        let pairing = authority();
+        let authorization = pair(&pairing, binding(dest.path()));
+        for name in [format!("phone-{ID}.zip"), ".receive-left.part".into()] {
+            fs::write(dest.path().join(name), &zip).unwrap();
+        }
+        let query = query(&authorization, ID, &manifest);
+        assert_eq!(
+            query_receipt(&pairing, dest.path(), &[], &query),
+            Ok(ReceiptStatus::Missing)
+        );
+        assert_eq!(names(dest.path()).len(), 2);
+    }
+
+    #[test]
+    fn query_cannot_probe_another_phone_or_notebook() {
+        let (dest, pairing, first, _, manifest) = lost_answer();
+        for owner in [
+            Binding {
+                phone: PhoneId::new([9; 32]),
+                ..first
+            },
+            Binding {
+                notebook: NotebookId::new([9; 32]),
+                ..first
+            },
+        ] {
+            let authorization = pair(&pairing, owner);
+            let query = query(&authorization, ID, &manifest);
+            assert_eq!(
+                query_receipt(&pairing, dest.path(), &[], &query),
+                Ok(ReceiptStatus::Missing)
+            );
+        }
+    }
+
+    #[test]
+    fn query_refuses_another_peer_folder_or_ended_pairing() {
+        let (dest, pairing, bound, _, manifest) = lost_answer();
+        let other = tempfile::tempdir().unwrap();
+        let authorization = pair(&pairing, bound);
+        let valid = || query(&authorization, ID, &manifest);
+        let ask = |folder: &Path, query: &ReceiptQuery<'_>| {
+            query_receipt(&pairing, folder, &[], query).unwrap_err()
+        };
+        for (case, query) in [
+            (
+                "phone",
+                ReceiptQuery {
+                    phone: PhoneId::new([9; 32]),
+                    ..valid()
+                },
+            ),
+            (
+                "desktop",
+                ReceiptQuery {
+                    desktop: DesktopId::new([9; 32]),
+                    ..valid()
+                },
+            ),
+            (
+                "notebook",
+                ReceiptQuery {
+                    notebook: NotebookId::new([9; 32]),
+                    ..valid()
+                },
+            ),
+        ] {
+            assert_eq!(ask(dest.path(), &query), refused(), "{case}");
+        }
+        assert_eq!(ask(other.path(), &valid()), refused());
+
+        // Pairing again ends the older authorization. Revoking ends the newer one too, and then
+        // not even a missing folder shows.
+        let newer = pair(&pairing, bound);
+        assert_eq!(ask(dest.path(), &valid()), refused());
+        pairing.lock().unwrap().revoke(bound.phone).unwrap();
+        let newer = query(&newer, ID, &manifest);
+        assert_eq!(ask(dest.path(), &newer), refused());
+        assert_eq!(ask(&dest.path().join("missing"), &newer), refused());
+    }
+
+    #[test]
+    fn query_refuses_invalid_input_and_reports_an_unavailable_folder() {
+        let (dest, pairing, bound, _, manifest) = lost_answer();
+        let authorization = pair(&pairing, bound);
+        let valid = || query(&authorization, ID, &manifest);
+        let ask = |vaults: &[PathBuf], query: &ReceiptQuery<'_>| {
+            query_receipt(&pairing, dest.path(), vaults, query)
+        };
+        for id in ["", "../0123456789abcdef0123456789ab", &ID.to_uppercase()] {
+            let error = ask(&[], &query(&authorization, id, &manifest)).unwrap_err();
+            assert!(error.contains("transfer ID"), "{id}");
+        }
+        for (archive_bytes, accepted) in [
+            (0, false),
+            (1, true),
+            (MAX_ARCHIVE_BYTES, true),
+            (MAX_ARCHIVE_BYTES + 1, false),
+        ] {
+            let sized = ReceiptQuery {
+                archive_bytes,
+                ..valid()
+            };
+            let answer = ask(&[], &sized);
+            if accepted {
+                assert_eq!(answer, Ok(ReceiptStatus::Conflict));
+            } else {
+                assert!(answer.unwrap_err().contains("receipt limits"));
+            }
+        }
+        assert!(ask(&[dest.path().into()], &valid())
+            .unwrap_err()
+            .contains("separate from active vaults"));
+        fs::remove_dir_all(dest.path()).unwrap();
+        assert!(ask(&[], &valid()).unwrap_err().contains("unavailable"));
+    }
+
+    #[test]
+    fn revocation_or_pairing_again_during_a_query_hides_every_answer() {
+        let (dest, pairing, bound, _, manifest) = lost_answer();
+        let (_, different) = fixture(&[("Note.md", b"other")]);
+        let endings: [fn(&Authority, Binding); 2] = [
+            |pairing, bound| pairing.lock().unwrap().revoke(bound.phone).unwrap(),
+            |pairing, bound| {
+                pair(pairing, bound);
+            },
+        ];
+        for end in endings {
+            for (id, manifest) in [(ID, &manifest), (ID, &different), (OTHER, &manifest)] {
+                let authorization = pair(&pairing, bound);
+                let compared = Cell::new(false);
+                let query = query(&authorization, id, manifest);
+                let answer = look_up(&pairing, dest.path(), &[], &query, |step| {
+                    assert!(is_free(&pairing), "the query held the lock at {step:?}");
+                    if step == Step::Compared {
+                        end(&pairing, bound);
+                        compared.set(true);
+                    }
+                });
+                assert!(compared.get());
+                assert_eq!(answer, Err(refused()));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_never_follows_links() {
+        use std::os::unix::fs::symlink;
+        let (dest, pairing, bound, _, manifest) = lost_answer();
+        let outside = tempfile::tempdir().unwrap();
+        let copy = outside.path().join("copy.zip");
+        let stored = dest.path().join(zip_name(&bound, ID));
+        let authorization = pair(&pairing, bound);
+        let query = query(&authorization, ID, &manifest);
+
+        // A link to the original inode would pass the post-open identity and digest checks.
+        let answer = look_up(&pairing, dest.path(), &[], &query, |step| {
+            if step == Step::Inspected {
+                fs::rename(&stored, &copy).unwrap();
+                symlink(&copy, &stored).unwrap();
+            }
+        });
+        assert_eq!(answer, Err("Cannot check the stored backup.".into()));
+
+        let ask = |folder: &Path| query_receipt(&pairing, folder, &[], &query);
+        assert_eq!(ask(dest.path()), Ok(ReceiptStatus::Conflict));
+        // A link to nothing still occupies the name.
+        fs::remove_file(&copy).unwrap();
+        assert_eq!(ask(dest.path()), Ok(ReceiptStatus::Conflict));
+        let linked = outside.path().join("linked");
+        symlink(dest.path(), &linked).unwrap();
+        assert!(ask(&linked).unwrap_err().contains("without links"));
+    }
+
+    #[test]
+    fn query_distinguishes_a_vanished_destination_from_a_missing_receipt() {
+        let (dest, pairing, bound, _, manifest) = lost_answer();
+        let authorization = pair(&pairing, bound);
+        let query = query(&authorization, OTHER, &manifest);
+        assert_eq!(
+            query_receipt(&pairing, dest.path(), &[], &query),
+            Ok(ReceiptStatus::Missing)
+        );
+        for (revoked, expected) in [
+            (false, "Backup destination is unavailable.".into()),
+            (true, refused()),
+        ] {
+            let answer = look_up(&pairing, dest.path(), &[], &query, |step| {
+                if step == Step::Located {
+                    fs::remove_dir_all(dest.path()).unwrap();
+                    if revoked {
+                        pairing.lock().unwrap().revoke(bound.phone).unwrap();
+                    }
+                }
+            });
+            assert_eq!(answer, Err(expected));
+            fs::create_dir(dest.path()).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_refuses_a_destination_that_resolves_elsewhere_during_lookup() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let (first, second) = (root.path().join("first"), root.path().join("second"));
+        for parent in [&first, &second] {
+            fs::create_dir_all(parent.join("backups")).unwrap();
+        }
+        let current = root.path().join("current");
+        symlink(&first, &current).unwrap();
+        let dest = current.join("backups");
+        let (_, manifest) = fixture(&[("Note.md", b"saved")]);
+        let pairing = authority();
+        let authorization = pair(&pairing, binding(&dest));
+        let query = query(&authorization, ID, &manifest);
+        let answer = look_up(&pairing, &dest, &[], &query, |step| {
+            if step == Step::Located {
+                fs::remove_file(&current).unwrap();
+                symlink(&second, &current).unwrap();
+            }
+        });
+        assert_eq!(
+            answer,
+            Err("Backup destination changed during lookup.".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_refuses_another_regular_file_that_replaces_the_inspected_one() {
+        let (dest, pairing, bound, zip, manifest) = lost_answer();
+        let stored = dest.path().join(zip_name(&bound, ID));
+        let other = dest.path().join("other.zip");
+        fs::write(&other, &zip).unwrap();
+        let authorization = pair(&pairing, bound);
+        let query = query(&authorization, ID, &manifest);
+        // The bytes are the expected ones, so only the file identity can tell.
+        let answer = look_up(&pairing, dest.path(), &[], &query, |step| {
+            if step == Step::Inspected {
+                fs::rename(&other, &stored).unwrap();
+            }
+        });
+        assert_eq!(answer, Err("Cannot check the stored backup.".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_fifo_is_refused_without_waiting_for_a_writer() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("receipt.zip");
+        fs::write(&fifo, b"stored backup").unwrap();
+        let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        std::thread::scope(|scope| {
+            let (send, receive) = mpsc::channel();
+            let fifo = &fifo;
+            let worker = scope.spawn(move || {
+                let result = compare_stored(fifo, 13, [0; 32], |step| {
+                    if step == Step::Inspected {
+                        fs::remove_file(fifo).unwrap();
+                        // name is a live, NUL-terminated path in the private test directory.
+                        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+                    }
+                });
+                send.send(result).unwrap();
+            });
+
+            let answer = receive.recv_timeout(Duration::from_secs(3));
+            if matches!(answer, Err(mpsc::RecvTimeoutError::Timeout)) {
+                // Unblock a regressed reader before failing the test.
+                let _peer = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(fifo)
+                    .unwrap();
+                worker.join().unwrap();
+                panic!("opening the replaced receipt blocked");
+            }
+            worker.join().unwrap();
+            assert_eq!(
+                answer.unwrap(),
+                Err("Cannot check the stored backup.".into())
+            );
+        });
+    }
+
+    #[test]
+    fn query_reports_a_file_that_vanishes_as_an_error_only_while_paired() {
+        for (revoked, expected) in [
+            (false, "Cannot check the stored backup.".into()),
+            (true, refused()),
+        ] {
+            let (dest, pairing, bound, _, manifest) = lost_answer();
+            let authorization = pair(&pairing, bound);
+            let query = query(&authorization, ID, &manifest);
+            let answer = look_up(&pairing, dest.path(), &[], &query, |step| {
+                if step == Step::Inspected {
+                    fs::remove_file(dest.path().join(zip_name(&bound, ID))).unwrap();
+                    if revoked {
+                        pairing.lock().unwrap().revoke(bound.phone).unwrap();
+                    }
+                }
+            });
+            assert_eq!(answer, Err(expected));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_reports_an_unreadable_folder_as_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dest, pairing, bound, _, manifest) = lost_answer();
+        let authorization = pair(&pairing, bound);
+        let query = query(&authorization, ID, &manifest);
+        for (mode, expected) in [
+            // The name cannot be looked up, which does not mean that it is missing.
+            (0o600, "Cannot check the stored backup."),
+            // The ZIP can be read, but the folder cannot be opened to make it durable.
+            (0o300, "Cannot make the backup directory durable."),
+        ] {
+            fs::set_permissions(dest.path(), fs::Permissions::from_mode(mode)).unwrap();
+            let answer = query_receipt(&pairing, dest.path(), &[], &query);
+            fs::set_permissions(dest.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(answer, Err(expected.into()));
+        }
+
+        // The folder error also stays hidden from a phone that lost its pairing meanwhile.
+        fs::set_permissions(dest.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let answer = look_up(&pairing, dest.path(), &[], &query, |step| {
+            if step == Step::Inspected {
+                pairing.lock().unwrap().revoke(bound.phone).unwrap();
+            }
+        });
+        fs::set_permissions(dest.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(answer, Err(refused()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_refuses_a_link_that_replaces_the_stored_zip() {
+        let (dest, pairing, bound, zip, manifest) = lost_answer();
+        let outside = tempfile::tempdir().unwrap();
+        let copy = outside.path().join("copy.zip");
+        let stored = dest.path().join(zip_name(&bound, ID));
+        let authorization = pair(&pairing, bound);
+        let upload = upload(&authorization, ID, &manifest);
+        let error = receive(
+            &pairing,
+            dest.path(),
+            &[],
+            &upload,
+            zip.as_slice(),
+            |step| {
+                if step == Step::Inspected {
+                    fs::rename(&stored, &copy).unwrap();
+                    std::os::unix::fs::symlink(&copy, &stored).unwrap();
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("different receipt"));
     }
 }
