@@ -121,6 +121,10 @@ enum Step {
 /// upload cannot delay a revocation. The upload is not read further once a change to the
 /// pairing is seen between reads. A revocation that takes the lock first prevents the
 /// publication. One that takes it later leaves the finished ZIP in place.
+///
+/// The stored pairing record is also checked at admission and again, under the lock, before
+/// publishing or answering. A missing, changed or unreadable record refuses. Checks around reads
+/// use memory only.
 pub fn receive_backup<S: BindingStore>(
     pairing: &Mutex<Pairing<S>>,
     destination: &Path,
@@ -166,7 +170,7 @@ fn receive<S: BindingStore>(
     };
     let digest = stream_digest(source, manifest.archive_bytes, part.as_file_mut());
     // Once the authorization is stale, the only answer is the refusal.
-    drop(lock_current(pairing, authorization)?);
+    drop(lock_stored(pairing, authorization)?);
     let digest = digest?;
     if digest != manifest.archive_sha256 {
         return Err("Backup archive does not match the expected digest.".into());
@@ -178,7 +182,7 @@ fn receive<S: BindingStore>(
     step(Step::Staged);
 
     let published = {
-        let _current = lock_current(pairing, authorization)?;
+        let _current = lock_stored(pairing, authorization)?;
         step(Step::Permitted);
         match staging.part.persist_noclobber(&target) {
             Ok(_) => {
@@ -201,7 +205,7 @@ fn receive<S: BindingStore>(
         step(Step::Compared);
         // Hashing the prior ZIP took time without the lock. Say nothing about it, not even
         // that the ID conflicts, unless the phone is still paired.
-        drop(lock_current(pairing, authorization)?);
+        drop(lock_stored(pairing, authorization)?);
         replay?;
     }
     Ok(Receipt {
@@ -264,7 +268,7 @@ fn look_up<S: BindingStore>(
     };
     step(Step::Compared);
     // Any answer, even an error, describes this phone's files.
-    drop(lock_current(pairing, query.authorization)?);
+    drop(lock_stored(pairing, query.authorization)?);
     status
 }
 
@@ -282,7 +286,7 @@ fn locate<S: BindingStore>(
     if peer != (binding.phone, binding.desktop, binding.notebook) {
         return Err(refused());
     }
-    drop(lock_current(pairing, authorization)?);
+    drop(lock_stored(pairing, authorization)?);
     if transfer_id.len() != 32
         || !transfer_id
             .bytes()
@@ -311,6 +315,19 @@ fn lock_current<'a, S: BindingStore>(
 ) -> Result<MutexGuard<'a, Pairing<S>>, String> {
     let pairing = pairing.lock().map_err(|_| refused())?;
     if !pairing.is_current(authorization) {
+        return Err(refused());
+    }
+    Ok(pairing)
+}
+
+/// [`lock_current`] plus a check of the stored record, for admitting a request and for the last
+/// check before publishing or answering.
+fn lock_stored<'a, S: BindingStore>(
+    pairing: &'a Mutex<Pairing<S>>,
+    authorization: &Authorization,
+) -> Result<MutexGuard<'a, Pairing<S>>, String> {
+    let mut pairing = lock_current(pairing, authorization)?;
+    if !pairing.confirm_stored(authorization) {
         return Err(refused());
     }
     Ok(pairing)
@@ -676,7 +693,9 @@ fn check_zip(file: &mut File, mut expected: HashMap<&str, &ManifestFile>) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::super::pairing::{Binding, SessionId, Side, StoreError, Token};
+    use super::super::pairing::{
+        Binding, SaveError, SessionId, Side, SqliteBindingStore, StoreError, Token,
+    };
     use super::*;
     use std::cell::Cell;
     use std::io::{Cursor, Write};
@@ -691,6 +710,8 @@ mod tests {
     struct MemoryStore {
         records: HashMap<PhoneId, Binding>,
         fail_remove: bool,
+        unavailable: bool,
+        finds: Cell<usize>,
     }
 
     impl BindingStore for MemoryStore {
@@ -698,9 +719,13 @@ mod tests {
             Ok(())
         }
         fn find(&self, phone: PhoneId) -> Result<Option<Binding>, StoreError> {
+            self.finds.set(self.finds.get() + 1);
+            if self.unavailable {
+                return Err(StoreError);
+            }
             Ok(self.records.get(&phone).copied())
         }
-        fn save(&mut self, binding: Binding) -> Result<(), StoreError> {
+        fn save(&mut self, binding: Binding) -> Result<(), SaveError> {
             self.records.insert(binding.phone, binding);
             Ok(())
         }
@@ -732,7 +757,7 @@ mod tests {
     }
 
     /// Pair through the real invitation and both confirmations.
-    fn pair(pairing: &Authority, binding: Binding) -> Authorization {
+    fn pair<S: BindingStore>(pairing: &Mutex<Pairing<S>>, binding: Binding) -> Authorization {
         let mut pairing = pairing.lock().unwrap();
         let (token, now) = (Token::from_secret(b"secret"), Duration::ZERO);
         pairing
@@ -1952,6 +1977,189 @@ mod tests {
             super::receive_backup(&pairing, dest.path(), &[], &upload, Untouched).unwrap_err();
         assert_eq!(error, refused());
         assert!(names(dest.path()).is_empty());
+    }
+
+    /// Ways the stored record stops supporting an issued authorization, without the authority
+    /// being told.
+    fn damages() -> [fn(&Authority, Binding); 3] {
+        [
+            |pairing, bound| {
+                pairing
+                    .lock()
+                    .unwrap()
+                    .store_mut()
+                    .records
+                    .remove(&bound.phone);
+            },
+            |pairing, bound| {
+                let changed = Binding {
+                    notebook: NotebookId::new([9; 32]),
+                    ..bound
+                };
+                let mut pairing = pairing.lock().unwrap();
+                pairing.store_mut().records.insert(bound.phone, changed);
+            },
+            |pairing, _| pairing.lock().unwrap().store_mut().unavailable = true,
+        ]
+    }
+
+    /// Put the record back, as if the damage had passed.
+    fn repair(pairing: &Authority, bound: Binding) {
+        let mut pairing = pairing.lock().unwrap();
+        pairing.store_mut().unavailable = false;
+        pairing.store_mut().records.insert(bound.phone, bound);
+    }
+
+    #[test]
+    fn storage_damage_before_admission_leaves_the_input_untouched() {
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        drop(zip);
+        for damage in damages() {
+            let dest = tempfile::tempdir().unwrap();
+            let pairing = authority();
+            let bound = binding(dest.path());
+            let authorization = pair(&pairing, bound);
+            damage(&pairing, bound);
+            let upload = upload(&authorization, ID, &manifest);
+            let answer = super::receive_backup(&pairing, dest.path(), &[], &upload, Untouched);
+            assert_eq!(answer.unwrap_err(), refused());
+            let asked = query(&authorization, ID, &manifest);
+            assert_eq!(
+                query_receipt(&pairing, dest.path(), &[], &asked),
+                Err(refused())
+            );
+            assert_eq!(names(dest.path()), Vec::<String>::new());
+            repair(&pairing, bound);
+            assert!(!pairing.lock().unwrap().is_current(&authorization));
+        }
+    }
+
+    #[test]
+    fn storage_damage_during_streaming_publishes_nothing() {
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        for damage in damages() {
+            let dest = tempfile::tempdir().unwrap();
+            let pairing = authority();
+            let bound = binding(dest.path());
+            let authorization = pair(&pairing, bound);
+            let upload = upload(&authorization, ID, &manifest);
+            let source = Halfway {
+                zip: &zip,
+                read: 0,
+                action: || damage(&pairing, bound),
+            };
+            let answer = super::receive_backup(&pairing, dest.path(), &[], &upload, source);
+            assert_eq!(answer.unwrap_err(), refused());
+            assert_eq!(names(dest.path()), Vec::<String>::new());
+            repair(&pairing, bound);
+            assert!(!pairing.lock().unwrap().is_current(&authorization));
+        }
+    }
+
+    #[test]
+    fn storage_damage_after_staging_publishes_nothing() {
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        for damage in damages() {
+            let dest = tempfile::tempdir().unwrap();
+            let pairing = authority();
+            let bound = binding(dest.path());
+            let authorization = pair(&pairing, bound);
+            let upload = upload(&authorization, ID, &manifest);
+            let answer = receive(
+                &pairing,
+                dest.path(),
+                &[],
+                &upload,
+                zip.as_slice(),
+                |step| {
+                    if step == Step::Staged {
+                        damage(&pairing, bound);
+                    }
+                },
+            );
+            assert_eq!(answer.unwrap_err(), refused());
+            assert_eq!(names(dest.path()), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn storage_damage_hides_replay_and_lookup_outcomes() {
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        let (_, other) = fixture(&[("Note.md", b"other")]);
+        for damage in damages() {
+            for (asked_for, step_to_damage) in [
+                (&manifest, Step::Located),
+                (&manifest, Step::Compared),
+                (&other, Step::Compared),
+            ] {
+                let (dest, pairing, bound, ..) = lost_answer();
+                let authorization = pair(&pairing, bound);
+                let asked = query(&authorization, ID, asked_for);
+                let answer = look_up(&pairing, dest.path(), &[], &asked, |step| {
+                    if step == step_to_damage {
+                        damage(&pairing, bound);
+                    }
+                });
+                assert_eq!(answer, Err(refused()));
+            }
+            let (dest, pairing, bound, ..) = lost_answer();
+            let authorization = pair(&pairing, bound);
+            let upload = upload(&authorization, ID, &manifest);
+            let answer = receive(
+                &pairing,
+                dest.path(),
+                &[],
+                &upload,
+                zip.as_slice(),
+                |step| {
+                    if step == Step::Compared {
+                        damage(&pairing, bound);
+                    }
+                },
+            );
+            assert_eq!(answer.unwrap_err(), refused());
+        }
+    }
+
+    #[test]
+    fn reads_check_the_authority_in_memory_only() {
+        let (zip, manifest) = fixture(&[("Note.md", &[7; 4096])]);
+        let finds = |chunk: usize| {
+            let dest = tempfile::tempdir().unwrap();
+            let pairing = authority();
+            let authorization = pair(&pairing, binding(dest.path()));
+            let upload = upload(&authorization, ID, &manifest);
+            let before = pairing.lock().unwrap().store_mut().finds.get();
+            let mut rest = zip.as_slice();
+            let source = FromFn(|buffer: &mut [u8]| {
+                let limit = chunk.min(buffer.len());
+                rest.read(&mut buffer[..limit])
+            });
+            super::receive_backup(&pairing, dest.path(), &[], &upload, source).unwrap();
+            let after = pairing.lock().unwrap().store_mut().finds.get();
+            after - before
+        };
+        assert_eq!(finds(1), finds(usize::MAX));
+    }
+
+    #[test]
+    fn a_damaged_pairing_database_stops_publication() {
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        let dest = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let database = folder.path().join("pairings.db");
+        let pairing = Mutex::new(Pairing::new(SqliteBindingStore::open(&database).unwrap()));
+        let bound = binding(dest.path());
+        let authorization = pair(&pairing, bound);
+        let upload = upload(&authorization, ID, &manifest);
+        let source = Halfway {
+            zip: &zip,
+            read: 0,
+            action: || fs::write(&database, b"not a database, only synthetic bytes").unwrap(),
+        };
+        let answer = super::receive_backup(&pairing, dest.path(), &[], &upload, source);
+        assert_eq!(answer.unwrap_err(), refused());
+        assert_eq!(names(dest.path()), Vec::<String>::new());
     }
 
     fn query<'a>(
