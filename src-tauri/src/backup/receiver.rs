@@ -3,8 +3,10 @@
 //! current pairing authorization.
 
 mod coordination;
+mod staging;
 
 pub use coordination::{lock_for_cleanup, CleanupGuard};
+pub use staging::{recover_staging, Recovery};
 
 use super::pairing::{
     Authorization, BindingStore, DesktopId, DestinationId, NotebookId, Pairing, PairingError,
@@ -151,13 +153,10 @@ fn receive<S: BindingStore>(
         active_vaults,
     )?;
     let (expected, uncompressed_bytes) = check_manifest(manifest)?;
-    // Declared before the staging file, so the file is gone before the folder is released.
+    // Declared before the staging, so the staging is gone before the folder is released.
     let _transfer = coordination::lock_for_transfer(&destination)?;
-    let mut part = tempfile::Builder::new()
-        .prefix(".receive-")
-        .suffix(".part")
-        .tempfile_in(&destination)
-        .map_err(|_| "Cannot create private backup staging.")?;
+    let mut staging = staging::create(&destination)?;
+    let part = &mut staging.part;
 
     let digest = stream_digest(source, manifest.archive_bytes, part.as_file_mut())?;
     if digest != manifest.archive_sha256 {
@@ -172,7 +171,7 @@ fn receive<S: BindingStore>(
     let published = {
         let _current = lock_current(pairing, authorization)?;
         step(Step::Permitted);
-        match part.persist_noclobber(&target) {
+        match staging.part.persist_noclobber(&target) {
             Ok(_) => {
                 step(Step::Published);
                 true
@@ -653,6 +652,7 @@ mod tests {
     use zip::write::{FullFileOptions, SimpleFileOptions};
 
     mod processes;
+    mod recovery;
 
     #[derive(Default)]
     struct MemoryStore {
@@ -1558,7 +1558,7 @@ mod tests {
             zip: &zip,
             read: 0,
             action: || {
-                assert_eq!(names(dest.path()).len(), 1, "staging has begun");
+                assert_eq!(names(dest.path()).len(), 2, "staging and its record exist");
                 // try_lock proves that streaming holds no lock, without risking a deadlock.
                 let mut pairing = pairing.try_lock().expect("streaming held the lock");
                 pairing.revoke(bound.phone).unwrap();
