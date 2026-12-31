@@ -32,7 +32,9 @@ fn counts(removed: usize, kept: usize, failed: usize) -> Recovery {
 
 /// Staging with its record, as a stopped process leaves it. Returns the two paths.
 fn abandoned(folder: &Path) -> (PathBuf, PathBuf) {
-    let mut staging = staging::create(folder).unwrap();
+    // Production resolves the folder before creating proof, as the cleanup guard does.
+    let directory = folder.canonicalize().unwrap();
+    let mut staging = staging::create(&directory).unwrap();
     staging.part.write_all(b"half an upload").unwrap();
     let part = staging.part.path().to_owned();
     staging.abandon();
