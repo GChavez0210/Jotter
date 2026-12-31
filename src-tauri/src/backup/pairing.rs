@@ -1,9 +1,10 @@
 //! Rules for pairing one phone notebook with one backup destination on this computer.
 //!
 //! This module only decides. The caller owns the transport, the screens, token generation and
-//! durable storage, and passes in one monotonic clock. Keep one [`Pairing`] behind one lock for
+//! where the records are stored ([`SqliteBindingStore`] keeps them on disk), and passes in one
+//! monotonic clock. Keep one [`Pairing`] behind one lock for
 //! the lifetime of its callbacks and authorizations. [`super::receiver::receive_backup`] holds
-//! that lock from [`Pairing::is_current`] until a received backup is published. Otherwise a
+//! that lock from [`Pairing::confirm_stored`] until a received backup is published. Otherwise a
 //! revocation could slip in between the check and the publish.
 
 use sha2::{Digest, Sha256};
@@ -11,6 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
+
+mod store;
+pub use store::SqliteBindingStore;
 
 // Provisional limits, to be settled together with the transport and the invitation format.
 pub const INVITATION_WINDOW: Duration = Duration::from_secs(120);
@@ -106,13 +110,23 @@ impl Binding {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoreError;
 
-/// Durable pairing records, at most one per phone. Each write is atomic: after an error the
-/// previous record is still in place.
+/// What a failed save left behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveError {
+    /// Proven: nothing was written, or the change was rolled back.
+    Unchanged,
+    /// The new record may or may not have been committed.
+    Uncertain,
+}
+
+/// Durable pairing records, at most one per phone. Each write is atomic: it leaves either the
+/// previous record or the new one, even when an error cannot say which.
 pub trait BindingStore {
     fn check_available(&self) -> Result<(), StoreError>;
     fn find(&self, phone: PhoneId) -> Result<Option<Binding>, StoreError>;
-    /// Add the record, or replace the one for the same phone.
-    fn save(&mut self, binding: Binding) -> Result<(), StoreError>;
+    /// Add the record, or replace the one for the same phone. Report [`SaveError::Unchanged`]
+    /// only when that is certain.
+    fn save(&mut self, binding: Binding) -> Result<(), SaveError>;
     /// Removing a missing record succeeds.
     fn remove(&mut self, phone: PhoneId) -> Result<(), StoreError>;
 }
@@ -313,7 +327,9 @@ impl<S: BindingStore> Pairing<S> {
     }
 
     /// Record one side's confirmation. The second side saves the binding. If saving fails, the
-    /// attempt ends, any previous binding stays, and pairing needs a new invitation.
+    /// attempt ends and pairing needs a new invitation. A previous binding stays usable only if
+    /// nothing was written. Otherwise the phone is refused until it is paired again or the app
+    /// restarts, when whatever was committed applies.
     pub fn confirm(
         &mut self,
         side: Side,
@@ -342,9 +358,13 @@ impl<S: BindingStore> Pairing<S> {
         }
         let binding = claim.binding;
         self.state = State::Idle;
-        self.store
-            .save(binding)
-            .map_err(|_| PairingError::Storage)?;
+        if let Err(error) = self.store.save(binding) {
+            if error == SaveError::Uncertain {
+                self.blocked.insert(binding.phone);
+                self.end_authorizations(binding.phone);
+            }
+            return Err(PairingError::Storage);
+        }
         self.blocked.remove(&binding.phone);
         self.end_authorizations(binding.phone);
         Ok(Confirmation::Paired)
@@ -382,10 +402,10 @@ impl<S: BindingStore> Pairing<S> {
 
     /// Allow a transfer or status query only for exactly the saved binding.
     pub fn authorize(&mut self, binding: Binding) -> Result<Authorization, PairingError> {
-        let saved = self
-            .store
-            .find(binding.phone)
-            .map_err(|_| PairingError::Storage)?;
+        let saved = self.store.find(binding.phone).map_err(|_| {
+            self.end_authorizations(binding.phone);
+            PairingError::Storage
+        })?;
         if saved != Some(binding) || self.blocked.contains(&binding.phone) {
             return Err(PairingError::Refused);
         }
@@ -395,12 +415,29 @@ impl<S: BindingStore> Pairing<S> {
         })
     }
 
-    /// Check an authorization issued by this instance before each step that has an effect,
-    /// and always just before publishing.
+    /// Whether nothing in this process has ended an authorization that this instance issued.
+    /// It reads memory only, so it suits frequent checks during a transfer. It does not show that
+    /// the stored record still supports the authorization: see [`Pairing::confirm_stored`].
     pub fn is_current(&self, authorization: &Authorization) -> bool {
         self.changed
             .get(&authorization.binding.phone)
             .is_none_or(|changed| authorization.issued > *changed)
+    }
+
+    /// Check an authorization against the stored record too. Call this to admit a request, and
+    /// while still holding the lock, before publishing or telling a peer any outcome. A missing,
+    /// changed or unreadable record ends every authorization of that phone.
+    pub fn confirm_stored(&mut self, authorization: &Authorization) -> bool {
+        let phone = authorization.binding.phone;
+        // A stale authorization must not end newer ones.
+        if !self.is_current(authorization) || self.blocked.contains(&phone) {
+            return false;
+        }
+        let stored = self.store.find(phone) == Ok(Some(authorization.binding));
+        if !stored {
+            self.end_authorizations(phone);
+        }
+        stored
     }
 
     /// Stop trusting a phone and end its unfinished work. After an error the phone
@@ -467,6 +504,8 @@ mod tests {
         saves: usize,
         unavailable: bool,
         fail_save: bool,
+        /// Report an uncertain save. `Some(true)` means that the record was committed anyway.
+        uncertain_save: Option<bool>,
         fail_remove: bool,
     }
 
@@ -482,10 +521,16 @@ mod tests {
             self.check_available()?;
             Ok(self.records.get(&phone).copied())
         }
-        fn save(&mut self, binding: Binding) -> Result<(), StoreError> {
+        fn save(&mut self, binding: Binding) -> Result<(), SaveError> {
             self.saves += 1;
             if self.fail_save {
-                return Err(StoreError);
+                return Err(SaveError::Unchanged);
+            }
+            if let Some(committed) = self.uncertain_save {
+                if committed {
+                    self.records.insert(binding.phone, binding);
+                }
+                return Err(SaveError::Uncertain);
             }
             self.records.insert(binding.phone, binding);
             Ok(())
@@ -876,6 +921,98 @@ mod tests {
             Err(Refused)
         );
         assert_eq!(pairing.store.records[&PHONE], BINDING);
+    }
+
+    #[test]
+    fn uncertain_save_ends_all_rights_of_that_phone_until_paired_again() {
+        for committed in [false, true] {
+            let mut pairing = paired();
+            let other = Binding {
+                phone: PhoneId(OTHER),
+                ..BINDING
+            };
+            pairing.store.records.insert(other.phone, other);
+            let running = pairing.authorize(BINDING).unwrap();
+            let unrelated = pairing.authorize(other).unwrap();
+            invite(&mut pairing, "second");
+            let replacement = pairing
+                .claim(
+                    secret("second"),
+                    SESSION,
+                    DESKTOP,
+                    PHONE,
+                    NotebookId(OTHER),
+                    START,
+                )
+                .unwrap();
+            pairing.store.uncertain_save = Some(committed);
+            pairing.confirm(Side::Phone, &replacement, START).unwrap();
+            assert_eq!(
+                pairing.confirm(Side::Desktop, &replacement, START),
+                Err(Storage)
+            );
+
+            assert_eq!(pairing.status(START), Status::Idle);
+            assert_eq!(
+                pairing.confirm(Side::Desktop, &replacement, START),
+                Err(Refused)
+            );
+            assert!(!pairing.is_current(&running));
+            assert!(!pairing.confirm_stored(&running));
+            assert_eq!(pairing.authorize(BINDING), Err(Refused));
+            assert_eq!(pairing.authorize(replacement.binding), Err(Refused));
+            assert!(pairing.confirm_stored(&unrelated));
+
+            // A later save that certainly wrote nothing does not lift the block.
+            pairing.store.uncertain_save = None;
+            pairing.store.fail_save = true;
+            invite(&mut pairing, "third");
+            let claimed = claim(&mut pairing, "third", START).unwrap();
+            pairing.confirm(Side::Phone, &claimed, START).unwrap();
+            assert_eq!(
+                pairing.confirm(Side::Desktop, &claimed, START),
+                Err(Storage)
+            );
+            assert_eq!(pairing.authorize(BINDING), Err(Refused));
+            assert_eq!(pairing.authorize(replacement.binding), Err(Refused));
+
+            pairing.store.fail_save = false;
+            pair(&mut pairing, "fourth");
+            let fresh = pairing.authorize(BINDING).unwrap();
+            assert!(pairing.confirm_stored(&fresh));
+            assert!(!pairing.is_current(&running));
+        }
+    }
+
+    #[test]
+    fn a_stored_record_that_no_longer_matches_ends_authorizations() {
+        let mut pairing = paired();
+        let first = pairing.authorize(BINDING).unwrap();
+        let second = pairing.authorize(BINDING).unwrap();
+        // Asking for another binding is refused without touching what was issued.
+        let other = Binding {
+            notebook: NotebookId(OTHER),
+            ..BINDING
+        };
+        assert_eq!(pairing.authorize(other), Err(Refused));
+        assert!(pairing.confirm_stored(&first));
+
+        pairing.store.unavailable = true;
+        assert_eq!(pairing.authorize(BINDING), Err(Storage));
+        pairing.store.unavailable = false;
+        assert!(!pairing.is_current(&first));
+        assert!(!pairing.is_current(&second));
+
+        let third = pairing.authorize(BINDING).unwrap();
+        pairing.store.records.clear();
+        assert!(!pairing.confirm_stored(&third));
+        pairing.store.records.insert(PHONE, BINDING);
+        assert!(!pairing.is_current(&third));
+
+        // A stale authorization does not end newer ones.
+        let newer = pairing.authorize(BINDING).unwrap();
+        assert!(!pairing.confirm_stored(&third));
+        assert!(pairing.is_current(&newer));
     }
 
     #[test]
