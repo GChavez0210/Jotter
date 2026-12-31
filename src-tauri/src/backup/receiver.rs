@@ -2,6 +2,10 @@
 //! supplied by its caller and does not open the archive's paths on disk. Every receipt needs a
 //! current pairing authorization.
 
+mod coordination;
+
+pub use coordination::{lock_for_cleanup, CleanupGuard};
+
 use super::pairing::{
     Authorization, BindingStore, DesktopId, DestinationId, NotebookId, Pairing, PairingError,
     PhoneId,
@@ -103,7 +107,9 @@ enum Step {
     Compared,
 }
 
-/// Receive a ZIP into an existing receiver-owned directory. The caller supplies every active
+/// Receive a ZIP into an existing receiver-owned directory. The receipt holds the folder's
+/// transfer lock from before staging until it returns, so it fails while a cleanup holds the
+/// folder or if the folder cannot be locked. The caller supplies every active
 /// vault root and keeps the destination and vault selection fixed during receipt. Keep the
 /// destination private to this app, and authenticate the expected manifest before using a
 /// network transport.
@@ -145,6 +151,8 @@ fn receive<S: BindingStore>(
         active_vaults,
     )?;
     let (expected, uncompressed_bytes) = check_manifest(manifest)?;
+    // Declared before the staging file, so the file is gone before the folder is released.
+    let _transfer = coordination::lock_for_transfer(&destination)?;
     let mut part = tempfile::Builder::new()
         .prefix(".receive-")
         .suffix(".part")
@@ -644,6 +652,8 @@ mod tests {
     use std::time::Duration;
     use zip::write::{FullFileOptions, SimpleFileOptions};
 
+    mod processes;
+
     #[derive(Default)]
     struct MemoryStore {
         records: HashMap<PhoneId, Binding>,
@@ -745,10 +755,12 @@ mod tests {
         format!("phone-{}-{transfer_id}.zip", binding.owner_tag())
     }
 
+    /// Everything in the folder except the lock file that stays there.
     fn names(folder: &Path) -> Vec<String> {
         let mut names: Vec<_> = fs::read_dir(folder)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != ".receive.lock")
             .collect();
         names.sort();
         names
@@ -848,7 +860,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(replay, receipt);
-        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 1);
+        assert_eq!(names(dest.path()).len(), 1);
     }
 
     const ID: &str = "0123456789abcdef0123456789abcdef";
@@ -880,7 +892,7 @@ mod tests {
         ] {
             let (zip, manifest) = fixture(&entries);
             assert!(receive_backup(dest.path(), &[], ID, &manifest, zip.as_slice()).is_err());
-            assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+            assert_eq!(names(dest.path()).len(), 0);
         }
     }
 
@@ -911,7 +923,7 @@ mod tests {
                 .unwrap_err()
                 .contains("special entry")
         );
-        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+        assert_eq!(names(dest.path()).len(), 0);
     }
 
     #[test]
@@ -928,7 +940,7 @@ mod tests {
                 .contains("different receipt")
         );
         assert_eq!(fs::read(receipt.path).unwrap(), zip);
-        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 1);
+        assert_eq!(names(dest.path()).len(), 1);
     }
 
     #[test]
@@ -953,7 +965,7 @@ mod tests {
             fs::read(dest.path().join(zip_name(&binding(dest.path()), ID))).unwrap(),
             zip
         );
-        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 2);
+        assert_eq!(names(dest.path()).len(), 2);
     }
 
     #[test]
@@ -976,7 +988,7 @@ mod tests {
                 sha256: [0; 32],
             });
         assert!(receive_backup(dest.path(), &[], ID, &manifest, io::empty()).is_err());
-        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+        assert_eq!(names(dest.path()).len(), 0);
     }
 
     #[test]
@@ -1009,14 +1021,14 @@ mod tests {
             )
             .is_err());
         }
-        assert_eq!(fs::read_dir(nested).unwrap().count(), 0);
+        assert_eq!(names(&nested).len(), 0);
     }
 
     /// Receives into an empty folder that must stay empty, and returns the refusal.
     fn refusal(id: &str, manifest: &TransferManifest, zip: &[u8]) -> String {
         let dest = tempfile::tempdir().unwrap();
         let error = receive_backup(dest.path(), &[], id, manifest, zip).unwrap_err();
-        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+        assert_eq!(names(dest.path()).len(), 0);
         error
     }
 
@@ -1143,7 +1155,7 @@ mod tests {
         zip.extend_from_slice(b"trailing data");
         describe_archive(&mut manifest, &zip);
         assert!(receive_backup(dest.path(), &[], ID, &manifest, zip.as_slice()).is_err());
-        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+        assert_eq!(names(dest.path()).len(), 0);
     }
 
     #[test]
@@ -1185,7 +1197,7 @@ mod tests {
         for rejected in [wrong_length, undercount, too_many, competing_footer] {
             describe_archive(&mut manifest, &rejected);
             assert!(receive_backup(dest.path(), &[], ID, &manifest, rejected.as_slice()).is_err());
-            assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+            assert_eq!(names(dest.path()).len(), 0);
         }
     }
 
@@ -1299,6 +1311,129 @@ mod tests {
         assert!(refusal(ID, &manifest, &pipe).contains("special entry"));
     }
 
+    #[test]
+    fn the_folder_stays_claimed_through_publication_and_replay() {
+        let dest = tempfile::tempdir().unwrap();
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        let pairing = authority();
+        let authorization = pair(&pairing, binding(dest.path()));
+        let upload = upload(&authorization, ID, &manifest);
+        for expected in [
+            vec![Step::Staged, Step::Permitted, Step::Published],
+            vec![
+                Step::Staged,
+                Step::Permitted,
+                Step::Inspected,
+                Step::Compared,
+            ],
+        ] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            receive(
+                &pairing,
+                dest.path(),
+                &[],
+                &upload,
+                zip.as_slice(),
+                |step| {
+                    assert!(lock_for_cleanup(dest.path(), &[]).is_err(), "{step:?}");
+                    seen.borrow_mut().push(step);
+                },
+            )
+            .unwrap();
+            assert_eq!(seen.into_inner(), expected);
+            lock_for_cleanup(dest.path(), &[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn lookups_and_refused_peers_leave_no_lock_file() {
+        let dest = tempfile::tempdir().unwrap();
+        let (_, manifest) = fixture(&[("Note.md", b"saved")]);
+        let pairing = authority();
+        let bound = binding(dest.path());
+        let authorization = pair(&pairing, bound);
+        let asked = query(&authorization, ID, &manifest);
+        assert_eq!(
+            query_receipt(&pairing, dest.path(), &[], &asked),
+            Ok(ReceiptStatus::Missing)
+        );
+        pairing.lock().unwrap().revoke(bound.phone).unwrap();
+        let refused_upload = upload(&authorization, ID, &manifest);
+        super::receive_backup(&pairing, dest.path(), &[], &refused_upload, Untouched).unwrap_err();
+        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cleanup_follows_the_destination_rules_of_receipts() {
+        let root = tempfile::tempdir().unwrap();
+        let vault = root.path().join("vault");
+        fs::create_dir(&vault).unwrap();
+        for folder in [root.path(), vault.as_path(), &root.path().join("missing")] {
+            assert!(lock_for_cleanup(folder, std::slice::from_ref(&vault)).is_err());
+        }
+        assert!(!root.path().join(".receive.lock").exists());
+        assert!(!vault.join(".receive.lock").exists());
+        let guard = lock_for_cleanup(&vault, &[]).unwrap();
+        assert_eq!(guard.directory(), vault.canonicalize().unwrap());
+    }
+
+    /// Neither side may use the folder, and the upload must not be read or staged.
+    #[cfg(unix)]
+    fn assert_unlockable(folder: &Path) {
+        let (_, manifest) = fixture(&[("Note.md", b"saved")]);
+        let before = fs::read_dir(folder).unwrap().count();
+        let error = receive_backup(folder, &[], ID, &manifest, Untouched).unwrap_err();
+        assert!(error.contains("folder lock"), "{error}");
+        assert!(lock_for_cleanup(folder, &[]).is_err());
+        assert_eq!(fs::read_dir(folder).unwrap().count(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_special_file_in_place_of_the_lock_is_refused() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        let absent = outside.path().join("absent");
+        fs::write(&victim, b"unrelated").unwrap();
+        for target in [&victim, &absent] {
+            let dest = tempfile::tempdir().unwrap();
+            symlink(target, dest.path().join(".receive.lock")).unwrap();
+            assert_unlockable(dest.path());
+        }
+        assert_eq!(fs::read(&victim).unwrap(), b"unrelated");
+        assert!(!absent.exists());
+
+        let dest = tempfile::tempdir().unwrap();
+        fs::create_dir(dest.path().join(".receive.lock")).unwrap();
+        assert_unlockable(dest.path());
+
+        let dest = tempfile::tempdir().unwrap();
+        let fifo = std::ffi::CString::new(
+            dest.path()
+                .join(".receive.lock")
+                .into_os_string()
+                .into_encoded_bytes(),
+        )
+        .unwrap();
+        // fifo is a live, NUL-terminated path in the private test directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_unlockable(dest.path());
+    }
+
+    #[test]
+    fn an_existing_file_under_the_lock_name_is_never_rewritten() {
+        let dest = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir_in(dest.path().parent().unwrap()).unwrap();
+        let victim = outside.path().join("victim");
+        fs::write(&victim, b"unrelated").unwrap();
+        fs::hard_link(&victim, dest.path().join(".receive.lock")).unwrap();
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        receive_backup(dest.path(), &[], ID, &manifest, zip.as_slice()).unwrap();
+        drop(lock_for_cleanup(dest.path(), &[]).unwrap());
+        assert_eq!(fs::read(&victim).unwrap(), b"unrelated");
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_a_linked_destination() {
@@ -1309,7 +1444,7 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
         assert!(receive_backup(&link, &[], ID, &manifest, zip.as_slice()).is_err());
-        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+        assert_eq!(names(&real).len(), 0);
     }
 
     #[test]
