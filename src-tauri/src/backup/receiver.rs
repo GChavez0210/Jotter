@@ -118,7 +118,8 @@ enum Step {
 ///
 /// `pairing` is the one shared authority that issued the authorization. Its lock is held only
 /// for short checks and for the publication itself, never while reading or hashing, so a slow
-/// upload cannot delay a revocation. A revocation that takes the lock first prevents the
+/// upload cannot delay a revocation. The upload is not read further once a change to the
+/// pairing is seen between reads. A revocation that takes the lock first prevents the
 /// publication. One that takes it later leaves the finished ZIP in place.
 pub fn receive_backup<S: BindingStore>(
     pairing: &Mutex<Pairing<S>>,
@@ -158,7 +159,15 @@ fn receive<S: BindingStore>(
     let mut staging = staging::create(&destination)?;
     let part = &mut staging.part;
 
-    let digest = stream_digest(source, manifest.archive_bytes, part.as_file_mut())?;
+    let source = Authorized {
+        pairing,
+        authorization,
+        source,
+    };
+    let digest = stream_digest(source, manifest.archive_bytes, part.as_file_mut());
+    // Once the authorization is stale, the only answer is the refusal.
+    drop(lock_current(pairing, authorization)?);
+    let digest = digest?;
     if digest != manifest.archive_sha256 {
         return Err("Backup archive does not match the expected digest.".into());
     }
@@ -396,6 +405,30 @@ fn open_inspected(target: &Path, named: &fs::Metadata) -> io::Result<File> {
         return Err(io::Error::other("the stored backup was replaced"));
     }
     Ok(file)
+}
+
+/// Upload input that is checked around every read, including retries of an interrupted one.
+/// The pairing lock is held for the checks only, never while the source is read, so a read that
+/// is already blocked has to return before a change can stop the upload.
+struct Authorized<'a, S, R> {
+    pairing: &'a Mutex<Pairing<S>>,
+    authorization: &'a Authorization,
+    source: R,
+}
+
+impl<S: BindingStore, R: Read> Read for Authorized<'_, S, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // Not `Interrupted`, which would be retried.
+        let check = || {
+            lock_current(self.pairing, self.authorization)
+                .map(drop)
+                .map_err(io::Error::other)
+        };
+        check()?;
+        let result = self.source.read(buffer);
+        check()?;
+        result
+    }
 }
 
 /// Hash the exact streamed bytes. Read at most one byte past the declared limit to distinguish
@@ -796,6 +829,32 @@ mod tests {
             let count = (&self.zip[self.read..end]).read(buffer)?;
             self.read += count;
             Ok(count)
+        }
+    }
+
+    /// Every way an authorization ends.
+    fn endings() -> [fn(&Authority, Binding); 3] {
+        [
+            |pairing, bound| pairing.lock().unwrap().revoke(bound.phone).unwrap(),
+            // The record stays behind, but this process no longer trusts the phone.
+            |pairing, bound| {
+                let mut pairing = pairing.lock().unwrap();
+                pairing.store_mut().fail_remove = true;
+                assert_eq!(pairing.revoke(bound.phone), Err(PairingError::Storage));
+            },
+            // Pairing again, even with the same values, ends earlier work.
+            |pairing, bound| {
+                pair(pairing, bound);
+            },
+        ]
+    }
+
+    /// Input whose every read is scripted by a test.
+    struct FromFn<F>(F);
+
+    impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for FromFn<F> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            (self.0)(buffer)
         }
     }
 
@@ -1453,20 +1512,7 @@ mod tests {
         let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
         let bound = binding(dest.path());
         let phone = bound.phone;
-        let endings: [fn(&Authority, Binding); 3] = [
-            |pairing, bound| pairing.lock().unwrap().revoke(bound.phone).unwrap(),
-            // The record stays behind, but this process no longer trusts the phone.
-            |pairing, bound| {
-                let mut pairing = pairing.lock().unwrap();
-                pairing.store_mut().fail_remove = true;
-                assert_eq!(pairing.revoke(bound.phone), Err(PairingError::Storage));
-            },
-            // Pairing again, even with the same values, ends earlier work.
-            |pairing, bound| {
-                pair(pairing, bound);
-            },
-        ];
-        for end in endings {
+        for end in endings() {
             let pairing = authority();
             let old = pair(&pairing, bound);
             end(&pairing, bound);
@@ -1545,6 +1591,134 @@ mod tests {
             super::receive_backup(&pairing, &missing, &[], &valid(), Untouched).unwrap_err();
         assert_eq!(error, refused());
         assert!(names(&paired).is_empty() && names(&other).is_empty());
+    }
+
+    #[test]
+    fn an_ended_authorization_stops_the_upload_after_the_read_in_flight() {
+        #[derive(Clone, Copy, Debug)]
+        enum InFlight {
+            Bytes,
+            Interrupted,
+            Failed,
+            EndOfInput,
+        }
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        for end in endings() {
+            for in_flight in [
+                InFlight::Bytes,
+                InFlight::Interrupted,
+                InFlight::Failed,
+                InFlight::EndOfInput,
+            ] {
+                // A new backup, and a replay of the one that is already published.
+                for transfer_id in [OTHER, ID] {
+                    let dest = tempfile::tempdir().unwrap();
+                    let pairing = authority();
+                    let bound = binding(dest.path());
+                    let old = pair(&pairing, bound);
+                    let prior = upload(&old, ID, &manifest);
+                    super::receive_backup(&pairing, dest.path(), &[], &prior, zip.as_slice())
+                        .unwrap();
+
+                    let mut reads = 0;
+                    let source = FromFn(|buffer: &mut [u8]| {
+                        reads += 1;
+                        let interrupted = io::Error::from(io::ErrorKind::Interrupted);
+                        match reads {
+                            // Retries continue while the authorization holds.
+                            1 => Err(interrupted),
+                            2 => (&zip[..8]).read(buffer),
+                            3 => {
+                                assert!(is_free(&pairing), "reading held the lock");
+                                end(&pairing, bound);
+                                match in_flight {
+                                    InFlight::Bytes => (&zip[8..]).read(buffer),
+                                    InFlight::Interrupted => Err(interrupted),
+                                    InFlight::Failed => Err(io::ErrorKind::BrokenPipe.into()),
+                                    InFlight::EndOfInput => Ok(0),
+                                }
+                            }
+                            _ => panic!("read again after the authorization ended"),
+                        }
+                    });
+                    let upload = upload(&old, transfer_id, &manifest);
+                    let error = super::receive_backup(&pairing, dest.path(), &[], &upload, source)
+                        .unwrap_err();
+                    assert_eq!(error, refused(), "{in_flight:?}");
+                    assert_eq!(reads, 3, "{in_flight:?}");
+                    assert_eq!(names(dest.path()), [zip_name(&bound, ID)]);
+                    assert_eq!(
+                        fs::read(dest.path().join(zip_name(&bound, ID))).unwrap(),
+                        zip
+                    );
+                    drop(lock_for_cleanup(dest.path(), &[]).expect("the folder was not released"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_authorization_that_ended_before_a_read_leaves_the_input_untouched() {
+        let dest = tempfile::tempdir().unwrap();
+        let bound = binding(dest.path());
+        for end in endings() {
+            let pairing = authority();
+            let old = pair(&pairing, bound);
+            let source = Authorized {
+                pairing: &pairing,
+                authorization: &old,
+                source: Untouched,
+            };
+            end(&pairing, bound);
+            assert!(stream_digest(source, 1, io::sink()).is_err());
+        }
+    }
+
+    #[test]
+    fn bytes_returned_after_revocation_do_not_reach_the_staging_writer() {
+        let dest = tempfile::tempdir().unwrap();
+        let pairing = authority();
+        let bound = binding(dest.path());
+        let authorization = pair(&pairing, bound);
+        let source = Authorized {
+            pairing: &pairing,
+            authorization: &authorization,
+            source: FromFn(|buffer: &mut [u8]| {
+                pairing.try_lock().unwrap().revoke(bound.phone).unwrap();
+                buffer[0] = b'x';
+                Ok(1)
+            }),
+        };
+        let mut output = Vec::new();
+        assert!(stream_digest(source, 1, &mut output).is_err());
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn revoking_one_phone_does_not_stop_the_upload_of_another() {
+        let dest = tempfile::tempdir().unwrap();
+        let (zip, manifest) = fixture(&[("Note.md", b"saved")]);
+        let pairing = authority();
+        let revoked = binding(dest.path());
+        let other = Binding {
+            phone: PhoneId::new([9; 32]),
+            ..revoked
+        };
+        pair(&pairing, revoked);
+        let authorization = pair(&pairing, other);
+        let mut read = 0;
+        let source = FromFn(|buffer: &mut [u8]| {
+            if read == 0 {
+                pairing.try_lock().unwrap().revoke(revoked.phone).unwrap();
+            }
+            let count = (&zip[read..zip.len().min(read + 8)]).read(buffer)?;
+            read += count;
+            Ok(count)
+        });
+        let upload = upload(&authorization, ID, &manifest);
+        let receipt = super::receive_backup(&pairing, dest.path(), &[], &upload, source).unwrap();
+        assert_eq!(fs::read(receipt.path).unwrap(), zip);
+        assert_eq!(names(dest.path()), [zip_name(&other, ID)]);
     }
 
     #[test]
